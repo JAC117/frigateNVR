@@ -6,7 +6,7 @@ from multiprocessing.synchronize import Event as MpEvent
 from playhouse.sqliteq import SqliteQueueDatabase
 
 from frigate.config import FrigateConfig
-from frigate.const import PROCESS_PRIORITY_HIGH
+from frigate.const import DB_CACHE_SIZE, PROCESS_PRIORITY_HIGH
 from frigate.models import Recordings, ReviewSegment
 from frigate.record.maintainer import RecordingMaintainer
 from frigate.util.process import FrigateProcess
@@ -30,7 +30,7 @@ class RecordProcess(FrigateProcess):
             self.config.database.path,
             pragmas={
                 "auto_vacuum": "FULL",  # Does not defragment database
-                "cache_size": -512 * 1000,  # 512MB of cache
+                "cache_size": DB_CACHE_SIZE,
                 "synchronous": "NORMAL",  # Safe when using WAL https://www.sqlite.org/pragma.html#pragma_synchronous
             },
             timeout=max(

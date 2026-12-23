@@ -38,6 +38,7 @@ from frigate.const import (
     CACHE_DIR,
     CLIPS_DIR,
     CONFIG_DIR,
+    DB_CACHE_SIZE,
     EXPORT_DIR,
     FACE_DIR,
     MODEL_CACHE_DIR,
@@ -297,7 +298,7 @@ class FrigateApp:
             self.config.database.path,
             pragmas={
                 "auto_vacuum": "FULL",  # Does not defragment database
-                "cache_size": -512 * 1000,  # 512MB of cache,
+                "cache_size": DB_CACHE_SIZE,
                 "synchronous": "NORMAL",  # Safe when using WAL https://www.sqlite.org/pragma.html#pragma_synchronous
             },
             timeout=max(

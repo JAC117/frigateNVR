@@ -96,6 +96,11 @@ AUDIO_MIN_CONFIDENCE = 0.5
 
 # DB constants
 
+# 32MB, negative because SQLite takes a size in KiB that way. every thread that
+# queries the database keeps its own connection and cache, so this is multiplied
+# by the API's threads. a far larger cache saves little time, since the OS caches
+# the database file as well
+DB_CACHE_SIZE = -32 * 1000
 MAX_WAL_SIZE = 10  # MB
 
 # Ffmpeg constants
