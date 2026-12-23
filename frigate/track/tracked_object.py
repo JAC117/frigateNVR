@@ -510,6 +510,21 @@ class TrackedObject:
             estimated_speed=self.thumbnail_data["current_estimated_speed"],
         )
 
+    def pin_thumbnail_frame(self) -> None:
+        """Keep the thumbnail's frame available once the camera stops caching it.
+
+        The camera drops frames from its cache when they are no longer needed by
+        an object it tracks, which can happen before the images of an ended
+        object are written.
+        """
+        if self.thumbnail_data is None:
+            return
+
+        frame_time = self.thumbnail_data["frame_time"]
+
+        if frame_time in self.frame_cache:
+            self.frame_cache = {frame_time: self.frame_cache[frame_time]}
+
     def write_snapshot_to_disk(self) -> None:
         webp_bytes = self.get_clean_webp()
         if webp_bytes is None:
