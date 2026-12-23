@@ -63,6 +63,39 @@ class TestNorfairDistance(unittest.TestCase):
         self.assertEqual(d, float("inf"))
 
 
+class TestNorfairDistanceValue(unittest.TestCase):
+    """distance() is the norm of the box's change relative to its estimate."""
+
+    def test_identical_boxes_have_no_distance(self) -> None:
+        box = np.array([[800, 400], [860, 520]])
+        self.assertEqual(distance(box, box.astype(float)), 0.0)
+
+    def test_each_component_is_relative_to_the_estimate(self) -> None:
+        estimate = np.array([[100.0, 100.0], [200.0, 300.0]])
+
+        for name, detection, expected in (
+            ("half a width right", [[150, 100], [250, 300]], 0.5),
+            ("quarter of a height down", [[100, 150], [200, 350]], 0.25),
+            ("twice as wide", [[50, 100], [250, 300]], 1.0),
+            ("half as wide", [[125, 100], [175, 300]], 1.0),
+            ("twice as tall", [[100, -100], [200, 300]], 1.0),
+        ):
+            with self.subTest(name):
+                self.assertAlmostEqual(
+                    distance(np.array(detection), estimate), expected
+                )
+
+    def test_components_combine_as_a_norm(self) -> None:
+        estimate = np.array([[100.0, 100.0], [200.0, 200.0]])
+        # 40 wider and 80 taller around a bottom center that moved (30, 60)
+        detection = np.array([[110, 80], [250, 260]])
+
+        self.assertAlmostEqual(
+            distance(detection, estimate),
+            math.sqrt(0.3**2 + 0.6**2 + 0.4**2 + 0.8**2),
+        )
+
+
 class TestTransformIsFinite(unittest.TestCase):
     def test_finite_homography_is_finite(self) -> None:
         matrix = np.array([[1.0, 0.0, 5.0], [0.0, 1.0, 3.0], [0.0, 0.0, 1.0]])

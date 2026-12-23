@@ -1,4 +1,5 @@
 import logging
+import math
 import random
 import string
 from collections.abc import Sequence
@@ -43,44 +44,34 @@ def distance(detection: np.ndarray, estimate: np.ndarray) -> float:
     # ultimately, this should try and estimate distance in 3-dimensional space
     # consider change in location, width, and height
 
-    estimate_dim = np.diff(estimate, axis=0).flatten()
-    detection_dim = np.diff(detection, axis=0).flatten()
+    # this runs for every detection and tracked object pair on every frame, and
+    # numpy's per call overhead dwarfs the math on 2x2 arrays, so use floats
+    (est_x1, est_y1), (est_x2, est_y2) = estimate.tolist()
+    (det_x1, det_y1), (det_x2, det_y2) = detection.tolist()
+
+    est_width = est_x2 - est_x1
+    est_height = est_y2 - est_y1
+    det_width = det_x2 - det_x1
+    det_height = det_y2 - det_y1
 
     # Guard against degenerate or non-finite boxes
-    if (
-        not np.all(np.isfinite(estimate_dim))
-        or not np.all(np.isfinite(detection_dim))
-        or estimate_dim[0] <= 0
-        or estimate_dim[1] <= 0
-        or detection_dim[0] <= 0
-        or detection_dim[1] <= 0
+    if not all(
+        math.isfinite(dim) and dim > 0
+        for dim in (est_width, est_height, det_width, det_height)
     ):
         return float("inf")
 
-    # get bottom center positions
-    detection_position = np.array(
-        [np.average(detection[:, 0]), np.max(detection[:, 1])]
-    )
-    estimate_position = np.array([np.average(estimate[:, 0]), np.max(estimate[:, 1])])
-
-    distance = (detection_position - estimate_position).astype(float)
-    # change in x relative to w
-    distance[0] /= estimate_dim[0]
-    # change in y relative to h
-    distance[1] /= estimate_dim[1]
+    # change in bottom center position, x relative to w and y relative to h
+    x_change = ((det_x1 + det_x2) / 2 - (est_x1 + est_x2) / 2) / est_width
+    y_change = (det_y2 - est_y2) / est_height
 
     # get ratio of widths and heights
     # normalize to 1
-    widths = np.sort([estimate_dim[0], detection_dim[0]])
-    heights = np.sort([estimate_dim[1], detection_dim[1]])
-    width_ratio = widths[1] / widths[0] - 1.0
-    height_ratio = heights[1] / heights[0] - 1.0
-
-    # change vector is relative x,y change and w,h ratio
-    change = np.append(distance, np.array([width_ratio, height_ratio]))
+    width_ratio = max(est_width, det_width) / min(est_width, det_width) - 1.0
+    height_ratio = max(est_height, det_height) / min(est_height, det_height) - 1.0
 
     # calculate euclidean distance of the change vector
-    return float(np.linalg.norm(change))
+    return math.hypot(x_change, y_change, width_ratio, height_ratio)
 
 
 def frigate_distance(detection: Detection, tracked_object: TrackedObject) -> float:
