@@ -22,6 +22,8 @@ from frigate.review.types import SeverityEnum
 from frigate.util.builtin import sanitize_float
 from frigate.util.image import (
     area,
+    calculate_snapshot_region,
+    convert_yuv_crop,
     get_snapshot_bytes,
     is_better_thumbnail,
 )
@@ -479,17 +481,28 @@ class TrackedObject:
         if self.thumbnail_data is None:
             return None, None
 
+        frame_time = self.thumbnail_data["frame_time"]
+
         try:
-            frame_time = self.thumbnail_data["frame_time"]
-            best_frame = cv2.cvtColor(
-                self.frame_cache[frame_time]["frame"],
-                cv2.COLOR_YUV2BGR_I420,
-            )
+            yuv_frame = self.frame_cache[frame_time]["frame"]
         except KeyError:
             logger.warning(
                 f"Unable to create snapshot because frame {frame_time} is not in the cache"
             )
             return None, None
+
+        if crop:
+            # only the crop is kept, so leave the rest of the frame blank. it
+            # still has its full size since that affects how boxes are drawn
+            best_frame = np.empty(
+                (yuv_frame.shape[0] * 2 // 3, yuv_frame.shape[1], 3), np.uint8
+            )
+            x1, y1, x2, y2 = calculate_snapshot_region(
+                best_frame.shape, self.thumbnail_data["box"]
+            )
+            best_frame[y1:y2, x1:x2] = convert_yuv_crop(yuv_frame, (x1, y1, x2, y2))
+        else:
+            best_frame = cv2.cvtColor(yuv_frame, cv2.COLOR_YUV2BGR_I420)
 
         return get_snapshot_bytes(
             best_frame,

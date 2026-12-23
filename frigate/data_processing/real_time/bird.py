@@ -14,7 +14,7 @@ from frigate.comms.event_metadata_updater import (
 from frigate.config import FrigateConfig
 from frigate.const import MODEL_CACHE_DIR
 from frigate.log import suppress_stderr_during
-from frigate.util.image import calculate_region
+from frigate.util.image import calculate_region, convert_yuv_crop
 
 from ..types import DataProcessorMetrics
 from .api import RealTimeProcessorApi
@@ -129,11 +129,7 @@ class BirdRealTimeProcessor(RealTimeProcessorApi):
             1.0,
         )
 
-        rgb = cv2.cvtColor(frame, cv2.COLOR_YUV2RGB_I420)
-        input = rgb[
-            y:y2,
-            x:x2,
-        ]
+        input = convert_yuv_crop(frame, (x, y, x2, y2), cv2.COLOR_YUV2RGB_I420)
 
         if input.shape != (224, 224):
             try:

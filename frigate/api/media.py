@@ -250,7 +250,9 @@ def latest_frame(
 
     camera_config = request.app.frigate_config.cameras.get(camera_name)
     if camera_config is not None:
-        frame = frame_processor.get_current_frame(camera_name, draw_options)
+        frame = frame_processor.get_current_frame(
+            camera_name, draw_options, params.height
+        )
         retry_interval = float(camera_config.ffmpeg.retry_interval or 10)
 
         is_offline = False

@@ -19,7 +19,7 @@ from frigate.log import suppress_stderr_during
 from frigate.util.builtin import EventsPerSecond, load_labels
 from frigate.util.classification import resize_classification_image
 from frigate.util.file import trim_oldest_files
-from frigate.util.image import calculate_region, write_image
+from frigate.util.image import calculate_region, convert_yuv_crop, write_image
 from frigate.util.object import box_overlaps
 
 from ..types import DataProcessorMetrics
@@ -255,8 +255,7 @@ class CustomStateClassificationProcessor(DeferredRealtimeProcessorApi):
         if not should_run:
             return
 
-        rgb = cv2.cvtColor(frame, cv2.COLOR_YUV2RGB_I420)
-        height, width = rgb.shape[:2]
+        height, width = frame.shape[0] * 2 // 3, frame.shape[1]
 
         # Convert normalized crop coordinates to pixel values
         x1 = int(camera_config.crop[0] * width)
@@ -276,7 +275,9 @@ class CustomStateClassificationProcessor(DeferredRealtimeProcessorApi):
             )
             return
 
-        cropped_frame = rgb[y1:y2, x1:x2]
+        cropped_frame = convert_yuv_crop(
+            frame, (x1, y1, x2, y2), cv2.COLOR_YUV2RGB_I420
+        )
 
         try:
             resized_frame = resize_classification_image(cropped_frame)
@@ -586,8 +587,7 @@ class CustomObjectClassificationProcessor(DeferredRealtimeProcessorApi):
             1.0,
         )
 
-        rgb = cv2.cvtColor(frame, cv2.COLOR_YUV2RGB_I420)
-        crop = rgb[y:y2, x:x2]
+        crop = convert_yuv_crop(frame, (x, y, x2, y2), cv2.COLOR_YUV2RGB_I420)
 
         try:
             resized_crop = resize_classification_image(crop)
