@@ -130,6 +130,55 @@ def map_input_frame(
     return np.ndarray(shape, dtype=np.uint8, buffer=buf)
 
 
+class InferenceTracker:
+    """Keeps the metrics of a detector process whose inferences can overlap."""
+
+    # well before the watchdog restarts a stuck detector
+    STUCK_SECONDS = 5
+
+    def __init__(self, avg_speed: InferenceSpeed, start_time: Any) -> None:
+        self.avg_speed = avg_speed
+        self.start_time = start_time
+        self.lock = threading.Lock()
+        # oldest first
+        self.in_progress: list[float] = []
+        self.last_end = 0.0
+
+    def start(self) -> float:
+        """Start an inference, returning when it started."""
+        with self.lock:
+            # monotonic so the watchdog doesn't mistake a wall clock step for a
+            # stuck detector
+            start = time.monotonic()
+            self.in_progress.append(start)
+            self.start_time.value = self.in_progress[0]
+            return start
+
+    def finish(self, start: float, end: float) -> None:
+        """Finish an inference that has been published.
+
+        Args:
+            start: When the inference started, as returned by start
+            end: When its detections were ready
+        """
+        with self.lock:
+            self.in_progress.remove(start)
+            self.start_time.value = self.in_progress[0] if self.in_progress else 0.0
+
+            # leave out the time spent waiting on the previous inference, so this
+            # is still how long the device takes for each one
+            self.avg_speed.update(max(0.0, end - max(start, self.last_end)))
+            self.last_end = max(end, self.last_end)
+
+    def is_stuck(self) -> bool:
+        """Return whether an inference has been running for far too long."""
+        with self.lock:
+            return (
+                bool(self.in_progress)
+                and time.monotonic() - self.in_progress[0] > self.STUCK_SECONDS
+            )
+
+
 class DetectorRunner(FrigateProcess):
     def __init__(
         self,
@@ -150,23 +199,86 @@ class DetectorRunner(FrigateProcess):
         self.config = config
         self.detector_config = detector_config
         self.outputs: dict[str, Any] = {}
+        self.thread_error: Exception | None = None
 
     def create_output_shm(self, name: str) -> None:
         out_shm = UntrackedSharedMemory(name=f"out-{name}", create=False)
         out_np: np.ndarray = np.ndarray((20, 6), dtype=np.float32, buffer=out_shm.buf)
         self.outputs[name] = {"shm": out_shm, "np": out_np}
 
+    def _create_detectors(self) -> list[LocalObjectDetector]:
+        """Load the model once for each inference that can be in progress."""
+        detectors = [LocalObjectDetector(detector_config=self.detector_config)]
+
+        while len(detectors) < self.detector_config.inference_threads:
+            try:
+                detectors.append(
+                    LocalObjectDetector(detector_config=self.detector_config)
+                )
+            except (RuntimeError, ValueError):
+                logger.warning(
+                    "Unable to load the model again, so inferences will not overlap",
+                    exc_info=True,
+                )
+                break
+
+        return detectors
+
     def run(self) -> None:
         self.pre_run_setup(self.config.logger)
 
-        frame_manager = SharedMemoryFrameManager()
-        object_detector = LocalObjectDetector(detector_config=self.detector_config)
-        detector_publisher = ObjectDetectorPublisher()
+        detectors = self._create_detectors()
+        tracker = InferenceTracker(self.avg_speed, self.start_time)
 
         for name in self.cameras:
             self.create_output_shm(name)
 
-        while not self.stop_event.is_set():
+        # daemon so that one stuck on the device can't keep the process alive
+        threads = [
+            threading.Thread(
+                target=self._run_thread, args=(detector, tracker), daemon=True
+            )
+            for detector in detectors[1:]
+        ]
+
+        for thread in threads:
+            thread.start()
+
+        self._run_thread(detectors[0], tracker)
+
+        for thread in threads:
+            thread.join(timeout=5)
+
+        # exit with an error, so the watchdog knows that the device failed
+        if self.thread_error is not None:
+            raise self.thread_error
+
+        logger.info("Exited detection process...")
+
+    def _run_thread(
+        self, object_detector: LocalObjectDetector, tracker: InferenceTracker
+    ) -> None:
+        """Run inferences on this thread, stopping every thread if one fails."""
+        try:
+            self._run_inferences(object_detector, tracker)
+        except Exception as e:
+            self.thread_error = e
+
+    def _run_inferences(
+        self, object_detector: LocalObjectDetector, tracker: InferenceTracker
+    ) -> None:
+        """Run inferences on queued frames until the process stops."""
+        frame_manager = SharedMemoryFrameManager()
+        detector_publisher = ObjectDetectorPublisher()
+
+        while not self.stop_event.is_set() and self.thread_error is None:
+            # the watchdog kills this process if an inference on another thread
+            # stays stuck. doing that while this one waits on the queue would
+            # leave it locked for whichever process reads it next
+            if tracker.is_stuck():
+                self.stop_event.wait(1)
+                continue
+
             try:
                 connection_id = self.detection_queue.get(timeout=1)
             except queue.Empty:
@@ -181,24 +293,19 @@ class DetectorRunner(FrigateProcess):
                 logger.warning(f"Failed to get frame {connection_id} from SHM")
                 continue
 
-            # detect and send the output. start_time is monotonic so the watchdog
-            # doesn't mistake a wall clock step for a stuck detector
-            mono_start = time.monotonic()
-            self.start_time.value = mono_start
+            # detect and send the output
+            start = tracker.start()
             detections = object_detector.detect_raw(input_frame)
-            duration = time.monotonic() - mono_start
+            end = time.monotonic()
 
             if connection_id not in self.outputs:
                 self.create_output_shm(connection_id)
 
             self.outputs[connection_id]["np"][:] = detections[:]
             detector_publisher.publish(connection_id)
-            self.start_time.value = 0.0
-
-            self.avg_speed.update(duration)
+            tracker.finish(start, end)
 
         detector_publisher.stop()
-        logger.info("Exited detection process...")
 
 
 class AsyncDetectorRunner(FrigateProcess):
@@ -364,13 +471,14 @@ class ObjectDetectProcess:
 
     def start_or_restart(self) -> None:
         if (self.detect_process is not None) and self.detect_process.is_alive():
+            stuck_start = self.detection_start.value
             logging.info("Waiting for detection process to exit gracefully...")
             self.detect_process.join(timeout=30)
             if self.detect_process.exitcode is None:
-                # detection_start is set only after detection_queue.get()
-                # returns. If it was reset during the grace period, the process
+                # detection_start is when the oldest inference in progress
+                # started. If it changed during the grace period, the process
                 # recovered and may be waiting on the shared queue again.
-                if self.detection_start.value == 0.0:
+                if self.detection_start.value != stuck_start:
                     logging.info("Detection process recovered before restart")
                     return
 

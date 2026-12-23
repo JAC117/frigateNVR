@@ -44,6 +44,25 @@ class TestDetectorRestart(unittest.TestCase):
         detector_runner.assert_not_called()
 
     @patch("frigate.object_detection.base.DetectorRunner")
+    def test_restart_is_abandoned_when_a_later_inference_is_running(
+        self, detector_runner: Mock
+    ) -> None:
+        """A busy detector that recovered nearly always has one in progress."""
+        detection_start = SimpleNamespace(value=123.0)
+        process = Mock(exitcode=None)
+        process.is_alive.return_value = True
+        process.join.side_effect = lambda timeout=None: setattr(
+            detection_start, "value", 150.0
+        )
+        detector = _make_detector(detection_start, process, Mock())
+
+        detector.start_or_restart()
+
+        process.kill.assert_not_called()
+        self.assertEqual(detection_start.value, 150.0)
+        detector_runner.assert_not_called()
+
+    @patch("frigate.object_detection.base.DetectorRunner")
     def test_restart_force_kills_detector_that_remains_stuck(
         self, detector_runner: Mock
     ) -> None:

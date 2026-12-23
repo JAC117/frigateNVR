@@ -302,6 +302,11 @@ class BaseDetectorConfig(BaseModel):
     device_spec_type: ClassVar[type] = str
     shareable: ClassVar[bool] = True
 
+    # how many inferences a detector process has in progress at once. the device
+    # still runs them one at a time, but the CPU can finish one and prepare the
+    # next meanwhile, which a shareable device gets from being listed again
+    inference_threads: ClassVar[int] = 1
+
     # the type field must be defined in all subclasses
     type: str = Field(
         default="cpu",

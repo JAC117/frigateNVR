@@ -29,6 +29,9 @@ class EdgeTpuDetectorConfig(BaseDetectorConfig):
     # a TPU can only be opened by one process
     shareable: ClassVar[bool] = False
 
+    # the runtime shares a TPU that is already open in the same process
+    inference_threads: ClassVar[int] = 2
+
     type: Literal[DETECTOR_KEY]
     device: str = Field(
         default=None,
