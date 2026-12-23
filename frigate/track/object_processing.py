@@ -64,15 +64,31 @@ class EndedObject:
     obj: TrackedObject
     frame_name: str
     frame_time: float
-    images_written: Future[None]
+    snapshot_written: Future[bool]
 
 
-def write_object_images(obj: TrackedObject) -> None:
-    """Write the thumbnail, and the snapshot if it has one, of an ended object."""
-    obj.write_thumbnail_to_disk()
+def write_object_images(obj: TrackedObject) -> bool:
+    """Write the thumbnail, and the snapshot if it has one, of an ended object.
 
-    if obj.has_snapshot:
-        obj.write_snapshot_to_disk()
+    Errors are only logged, since one image can be written without the other and
+    the object still has to end, or its event would stay in progress.
+
+    Returns:
+        Whether a snapshot was written
+    """
+    try:
+        obj.write_thumbnail_to_disk()
+    except Exception:
+        logger.exception("Failed to write thumbnail for %s", obj.obj_data["id"])
+
+    if not obj.has_snapshot:
+        return False
+
+    try:
+        return obj.write_snapshot_to_disk()
+    except Exception:
+        logger.exception("Failed to write snapshot for %s", obj.obj_data["id"])
+        return False
 
 
 class TrackedObjectProcessor(threading.Thread):
@@ -284,9 +300,22 @@ class TrackedObjectProcessor(threading.Thread):
             self.camera_states[camera] = camera_state
 
     def publish_object_end(
-        self, camera: str, obj: TrackedObject, frame_name: str, frame_time: float
+        self,
+        camera: str,
+        obj: TrackedObject,
+        frame_name: str,
+        frame_time: float,
+        snapshot_failed: bool = False,
     ) -> None:
-        """Publish that an object ended."""
+        """Publish that an object ended.
+
+        Args:
+            camera: Camera that the object was on
+            obj: The object that ended
+            frame_name: Name of the frame it ended on
+            frame_time: Time of the frame it ended on
+            snapshot_failed: If it should have a snapshot that wasn't written
+        """
         if not obj.false_positive:
             message = {
                 "before": obj.previous,
@@ -301,7 +330,7 @@ class TrackedObjectProcessor(threading.Thread):
                 EventStateEnum.end,
                 camera,
                 frame_name,
-                obj.to_dict(),
+                {**obj.to_dict(), "snapshot_failed": snapshot_failed},
                 frame_time,
             )
         )
@@ -313,21 +342,19 @@ class TrackedObjectProcessor(threading.Thread):
             wait: Wait for images that are still being written
         """
         while self.ended_objects and (
-            wait or self.ended_objects[0].images_written.done()
+            wait or self.ended_objects[0].snapshot_written.done()
         ):
             ended = self.ended_objects.popleft()
-            error = ended.images_written.exception()
-
-            # the object still has to end, or its event would stay in progress
-            if error is not None:
-                logger.error(
-                    "Failed to write images for %s",
-                    ended.obj.obj_data["id"],
-                    exc_info=error,
-                )
+            snapshot_written = ended.snapshot_written.result()
+            snapshot_failed = ended.obj.has_snapshot and not snapshot_written
+            ended.obj.has_snapshot = snapshot_written
 
             self.publish_object_end(
-                ended.camera, ended.obj, ended.frame_name, ended.frame_time
+                ended.camera,
+                ended.obj,
+                ended.frame_name,
+                ended.frame_time,
+                snapshot_failed,
             )
 
     def should_save_snapshot(

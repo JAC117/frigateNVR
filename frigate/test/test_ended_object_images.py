@@ -13,9 +13,13 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+from peewee import SqliteDatabase
+from peewee_migrate import Router
 
 from frigate.config import FrigateConfig
+from frigate.events.maintainer import EventProcessor
 from frigate.events.types import EventStateEnum
+from frigate.models import Event
 from frigate.track.object_processing import TrackedObjectProcessor
 from frigate.track.tracked_object import TrackedObject
 
@@ -189,17 +193,99 @@ class TestEndedObjectImages(unittest.TestCase):
         for path in self._image_paths("1"):
             self.assertTrue(os.path.exists(path), path)
 
-    def test_failed_write_still_ends_the_object(self) -> None:
+    def _save_event(self, saved_before: bool) -> Event | None:
+        """Get the event that is saved for the object that ended.
+
+        Args:
+            saved_before: If the event was saved with a snapshot as it started
+        """
+        event_data = self.processor.event_sender.publish.call_args.args[0][4]
+        # built without __init__, which connects to the other processes
+        events = EventProcessor.__new__(EventProcessor)
+        events.config = self.processor.config
+        events.event_end_publisher = MagicMock()
+        events.events_in_process = {
+            event_data["id"]: {
+                **event_data,
+                "end_time": None,
+                "has_clip": False,
+                "has_snapshot": saved_before,
+            }
+        }
+        database = SqliteDatabase(":memory:")
+
+        with database.bind_ctx([Event]), database.connection_context():
+            Router(database).run()
+            events.handle_object_detection(EventStateEnum.end, CAMERA, event_data)
+            return Event.get_or_none(Event.id == event_data["id"])
+
+    def test_event_has_the_snapshot_that_was_written(self) -> None:
+        for saved_before in (True, False):
+            with self.subTest(saved_before=saved_before):
+                obj = self._make_object("1")
+                obj.obj_data["end_time"] = FRAME_TIME + 5
+                self._end(obj)
+                self.processor.publish_ended_objects(wait=True)
+
+                self.assertTrue(self._save_event(saved_before).has_snapshot)
+
+    def test_event_has_no_snapshot_if_writing_it_failed(self) -> None:
+        """Otherwise the UI, notifications, and GenAI ask for a missing file."""
+        for name, method, failure in (
+            ("disk full", "write_snapshot_to_disk", {"side_effect": OSError("full")}),
+            ("no image", "get_clean_webp", {"return_value": None}),
+        ):
+            with self.subTest(name):
+                self.processor.event_sender.reset_mock()
+                obj = self._make_object(name)
+                obj.obj_data["end_time"] = FRAME_TIME + 5
+
+                with patch.object(obj, method, **failure), self.assertLogs("frigate"):
+                    self._end(obj)
+                    self.processor.publish_ended_objects(wait=True)
+
+                snapshot, thumbnail = self._image_paths(name)
+                self.assertFalse(os.path.exists(snapshot))
+                self.assertTrue(os.path.exists(thumbnail))
+
+                # it still has to end, or it would stay in progress
+                self.assertEqual(self._ended_ids(), [name])
+                message = json.loads(self.processor.dispatcher.publish.call_args[0][1])
+                self.assertFalse(message["after"]["has_snapshot"])
+
+                # events keep a snapshot they had, but this one never existed
+                event = self._save_event(saved_before=True)
+                self.assertFalse(event.has_snapshot)
+                self.assertEqual(event.end_time, FRAME_TIME + 5)
+
+    def test_snapshot_is_written_if_the_thumbnail_fails(self) -> None:
         obj = self._make_object("1")
+        obj.obj_data["end_time"] = FRAME_TIME + 5
 
         with (
-            patch.object(obj, "write_snapshot_to_disk", side_effect=OSError("full")),
+            patch.object(obj, "write_thumbnail_to_disk", side_effect=OSError("full")),
             self.assertLogs("frigate.track.object_processing", "ERROR"),
         ):
             self._end(obj)
             self.processor.publish_ended_objects(wait=True)
 
+        self.assertTrue(os.path.exists(self._image_paths("1")[0]))
         self.assertEqual(self._ended_ids(), ["1"])
+        self.assertTrue(self._save_event(saved_before=True).has_snapshot)
+
+    def test_event_keeps_its_snapshot_if_they_are_disabled_meanwhile(self) -> None:
+        """Not writing a snapshot is only a failure if there should be one."""
+        obj = self._make_object("1")
+        obj.obj_data["end_time"] = FRAME_TIME + 5
+
+        with (
+            patch.object(self.processor, "should_save_snapshot", return_value=False),
+            patch.object(self.processor, "should_retain_recording", return_value=True),
+        ):
+            self._end(obj)
+            self.processor.publish_ended_objects(wait=True)
+
+        self.assertTrue(self._save_event(saved_before=True).has_snapshot)
 
     def test_objects_end_in_order(self) -> None:
         for obj_id in ("1", "2", "3"):

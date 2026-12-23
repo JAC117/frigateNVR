@@ -525,19 +525,23 @@ class TrackedObject:
         if frame_time in self.frame_cache:
             self.frame_cache = {frame_time: self.frame_cache[frame_time]}
 
-    def write_snapshot_to_disk(self) -> None:
+    def write_snapshot_to_disk(self) -> bool:
+        """Write the clean snapshot, returning False if there is no image for it."""
         webp_bytes = self.get_clean_webp()
         if webp_bytes is None:
             logger.warning(f"Unable to save snapshot for {self.obj_data['id']}.")
-        else:
-            with open(
-                os.path.join(
-                    CLIPS_DIR,
-                    f"{self.camera_config.name}-{self.obj_data['id']}-clean.webp",
-                ),
-                "wb",
-            ) as p:
-                p.write(webp_bytes)
+            return False
+
+        with open(
+            os.path.join(
+                CLIPS_DIR,
+                f"{self.camera_config.name}-{self.obj_data['id']}-clean.webp",
+            ),
+            "wb",
+        ) as p:
+            p.write(webp_bytes)
+
+        return True
 
     def write_thumbnail_to_disk(self) -> None:
         if not self.camera_config.name:
