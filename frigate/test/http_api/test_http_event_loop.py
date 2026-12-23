@@ -8,11 +8,13 @@ import asyncio
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+from frigate.models import Event, Recordings, ReviewSegment, UserReviewStatus
 from frigate.test.http_api.base_http_test import AuthTestClient, BaseTestHttp
+from frigate.util.time import get_dst_transitions
 
 
 def on_event_loop() -> bool:
@@ -27,7 +29,7 @@ def on_event_loop() -> bool:
 
 class TestSlowHandlersLeaveEventLoop(BaseTestHttp):
     def setUp(self) -> None:
-        super().setUp([])
+        super().setUp([Event, Recordings, ReviewSegment, UserReviewStatus])
         self.app = super().create_app()
         self.app.detected_frames_processor = MagicMock()
         self.ran_on_event_loop: list[bool] = []
@@ -56,3 +58,27 @@ class TestSlowHandlersLeaveEventLoop(BaseTestHttp):
         )
 
         self._assert_off_event_loop("/front_door/latest.webp")
+
+    def test_recordings_summaries(self) -> None:
+        self.insert_mock_recording("1")
+
+        for path in ("/recordings/summary", "/front_door/recordings/summary"):
+            self.ran_on_event_loop.clear()
+
+            with (
+                self.subTest(path),
+                patch(
+                    "frigate.api.record.get_dst_transitions",
+                    self._record(get_dst_transitions),
+                ),
+            ):
+                self._assert_off_event_loop(path)
+
+    def test_review_summary(self) -> None:
+        self.insert_mock_review_segment("1")
+
+        with patch(
+            "frigate.api.review.get_dst_transitions",
+            self._record(get_dst_transitions),
+        ):
+            self._assert_off_event_loop("/review/summary")
