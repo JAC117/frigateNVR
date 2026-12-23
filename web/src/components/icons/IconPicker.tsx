@@ -1,6 +1,6 @@
 import React, { useCallback, useMemo, useRef, useState } from "react";
-import { IconType } from "react-icons";
-import * as LuIcons from "react-icons/lu";
+import type * as LuIcons from "react-icons/lu";
+import { LuFolder } from "react-icons/lu";
 import { Input } from "@/components/ui/input";
 import {
   Popover,
@@ -11,6 +11,8 @@ import { IoClose } from "react-icons/io5";
 import Heading from "../ui/heading";
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
+import ActivityIndicator from "../indicators/activity-indicator";
+import useLucideIcons from "@/hooks/use-lucide-icons";
 
 import { useTranslation } from "react-i18next";
 
@@ -18,7 +20,6 @@ export type IconName = keyof typeof LuIcons;
 
 export type IconElement = {
   name?: string;
-  Icon?: IconType;
 };
 
 type IconPickerProps = {
@@ -37,7 +38,12 @@ export default function IconPicker({
   const containerRef = useRef<HTMLDivElement>(null);
   const [searchTerm, setSearchTerm] = useState("");
 
-  const iconSets = useMemo(() => [...Object.entries(LuIcons)], []);
+  const { data: lucideIcons } = useLucideIcons();
+  const SelectedIcon = lucideIcons?.[selectedIcon?.name as IconName];
+  const iconSets = useMemo(
+    () => Object.entries(lucideIcons ?? {}),
+    [lucideIcons],
+  );
 
   const icons = useMemo(
     () =>
@@ -50,9 +56,9 @@ export default function IconPicker({
   );
 
   const handleIconSelect = useCallback(
-    ({ name, Icon }: IconElement) => {
+    ({ name }: IconElement) => {
       if (setSelectedIcon) {
-        setSelectedIcon({ name, Icon });
+        setSelectedIcon({ name });
       }
       setSearchTerm("");
     },
@@ -68,7 +74,7 @@ export default function IconPicker({
         }}
       >
         <PopoverTrigger asChild>
-          {!selectedIcon?.name || !selectedIcon?.Icon ? (
+          {!selectedIcon?.name || !SelectedIcon ? (
             <Button
               className="mt-2 w-full text-muted-foreground"
               aria-label={t("iconPicker.selectIcon")}
@@ -79,7 +85,7 @@ export default function IconPicker({
             <div className="hover:cursor-pointer">
               <div className="my-3 flex w-full flex-row items-center justify-between gap-2">
                 <div className="flex flex-row items-center gap-2">
-                  <selectedIcon.Icon size={15} />
+                  <SelectedIcon size={15} />
                   <div className="text-sm">
                     {selectedIcon.name
                       .replace(/^Lu/, "")
@@ -90,7 +96,7 @@ export default function IconPicker({
                 <IoClose
                   className="mx-2 hover:cursor-pointer"
                   onClick={() => {
-                    handleIconSelect({ name: undefined, Icon: undefined });
+                    handleIconSelect({ name: undefined });
                   }}
                 />
               </div>
@@ -124,6 +130,9 @@ export default function IconPicker({
             onChange={(e) => setSearchTerm(e.target.value)}
           />
           <div className="scrollbar-container flex h-full flex-col overflow-y-auto">
+            {!lucideIcons && (
+              <ActivityIndicator className="size-6 self-center" />
+            )}
             <div className="grid grid-cols-6 gap-2 pr-1">
               {icons.map(([name, Icon]) => (
                 <div
@@ -138,7 +147,7 @@ export default function IconPicker({
                   <Icon
                     className="size-6"
                     onClick={() => {
-                      handleIconSelect({ name, Icon });
+                      handleIconSelect({ name });
                       setOpen(false);
                     }}
                   />
@@ -152,16 +161,21 @@ export default function IconPicker({
   );
 }
 
-type IconRendererProps = {
-  icon: IconType | undefined;
-  size?: number;
+type LucideIconProps = {
+  name?: string;
   className?: string;
 };
 
-export function IconRenderer({ icon, size, className }: IconRendererProps) {
-  if (!icon) {
-    return null;
+/** Show a Lucide icon chosen at runtime, or a folder if there is no such icon. */
+export function LucideIcon({ name, className }: LucideIconProps) {
+  const { data: lucideIcons, error } = useLucideIcons();
+
+  if (!lucideIcons && !error) {
+    // hold the space of the icon so nothing moves once it loads
+    return <span className={className} />;
   }
 
-  return <>{React.createElement(icon, { size, className })}</>;
+  const Icon = lucideIcons?.[name as IconName] ?? LuFolder;
+
+  return <Icon className={className} />;
 }

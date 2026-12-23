@@ -47,8 +47,7 @@ import {
   CommandList,
   CommandSeparator,
 } from "../ui/command";
-import { IconRenderer } from "../icons/IconPicker";
-import * as LuIcons from "react-icons/lu";
+import { LucideIcon } from "../icons/IconPicker";
 import { isDesktop, isMobile } from "react-device-detect";
 import { Drawer, DrawerContent } from "../ui/drawer";
 import SaveExportOverlay from "./SaveExportOverlay";
@@ -66,7 +65,6 @@ import { useIsAdmin } from "@/hooks/use-is-admin";
 import { useDateLocale } from "@/hooks/use-date-locale";
 import { formatUnixTimestampToDateTime } from "@/utils/dateUtil";
 import { isReplayCamera } from "@/utils/cameraUtil";
-import { isValidIconName } from "@/utils/iconUtil";
 
 const EXPORT_OPTIONS = [
   "1",
@@ -1196,12 +1194,8 @@ export function ExportContent({
                                   applyCameraSelection(group.cameras)
                                 }
                               >
-                                <IconRenderer
-                                  icon={
-                                    isValidIconName(group.icon)
-                                      ? LuIcons[group.icon]
-                                      : LuIcons.LuFolder
-                                  }
+                                <LucideIcon
+                                  name={group.icon}
                                   className="mr-2 size-4 text-secondary-foreground"
                                 />
                                 <span className="truncate">{group.name}</span>

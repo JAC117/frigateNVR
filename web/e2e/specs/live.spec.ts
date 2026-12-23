@@ -7,6 +7,9 @@
  * now-deleted ptz-overlay.spec.ts.
  */
 
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { LuCarFront } from "react-icons/lu";
 import { test, expect } from "../fixtures/frigate-test";
 import { LivePage } from "../pages/live.page";
 import { installWsFrameCapture, waitForWsFrame } from "../helpers/ws-frames";
@@ -304,5 +307,81 @@ test.describe("Live camera groups @medium", () => {
       .locator('[aria-label="Camera Groups"]:not([inert] *)')
       .first();
     await expect(group.locator("svg")).toBeVisible({ timeout: 10_000 });
+  });
+
+  test("group icons are downloaded once a group is shown", async ({
+    frigateApp,
+  }) => {
+    const iconRequests: string[] = [];
+    frigateApp.page.on("request", (request) => {
+      if (request.url().includes("lucide-icons")) {
+        iconRequests.push(request.url());
+      }
+    });
+    await frigateApp.installDefaults({
+      config: {
+        camera_groups: {
+          default: { cameras: ["front_door"], icon: "LuCarFront" },
+        },
+      },
+    });
+
+    // the full icon set is large, so it must not be part of the main bundle
+    await frigateApp.goto("/review");
+    await frigateApp.page.waitForLoadState("networkidle");
+    expect(iconRequests).toHaveLength(0);
+
+    await frigateApp.page.locator('a[href="/"]').first().click();
+    const group = frigateApp.page
+      .locator('[aria-label="Camera Groups"]:not([inert] *)')
+      .first();
+    await expect
+      .poll(() => group.locator("svg").innerHTML())
+      .toBe(
+        renderToStaticMarkup(createElement(LuCarFront)).replace(
+          /^<svg[^>]*>|<\/svg>$/g,
+          "",
+        ),
+      );
+    expect(iconRequests).toHaveLength(1);
+  });
+
+  test("an icon can be searched for and saved with a group", async ({
+    frigateApp,
+  }) => {
+    let savedIcon: string | null = null;
+    await frigateApp.page.route("**/api/config/set?*", (route) => {
+      savedIcon = new URL(route.request().url()).searchParams.get(
+        "camera_groups.garden.icon",
+      );
+      return route.fulfill({ json: { success: true } });
+    });
+    await frigateApp.goto("/");
+
+    const page = frigateApp.page;
+    if (frigateApp.isMobile) {
+      await page
+        .getByRole("button", { name: "Show all camera groups" })
+        .click();
+    }
+    await page
+      .getByRole("button", { name: /^(Add|Edit) Camera Groups?$/ })
+      .first()
+      .click();
+    await page.getByRole("button", { name: "Add Camera Group" }).last().click();
+    await page.getByRole("textbox").first().fill("garden");
+    await page.getByRole("switch").last().click();
+
+    const icon = page.getByRole("button", { name: "Select an icon" });
+    await icon.click();
+    await page.getByPlaceholder("Search for an icon…").fill("LuFlower2");
+    await page.locator(".grid-cols-6 svg").click();
+
+    // the picker shows the name of the selected icon in place of the button
+    await expect(icon).toHaveCount(0);
+    await expect(page.getByText("Flower2")).toBeVisible();
+
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect.poll(() => savedIcon).toBe("LuFlower2");
   });
 });

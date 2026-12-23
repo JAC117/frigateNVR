@@ -11,7 +11,7 @@ import { Button, buttonVariants } from "../ui/button";
 import { useCallback, useContext, useEffect, useMemo, useState } from "react";
 import OverflowStrip from "../mobile/OverflowStrip";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
-import { LuPencil, LuPlus } from "react-icons/lu";
+import { LuPencil, LuPlus, LuSettings } from "react-icons/lu";
 import {
   Dialog,
   DialogContent,
@@ -61,9 +61,8 @@ import { deleteUserNamespacedKey } from "@/hooks/use-user-persistence";
 import { AuthContext } from "@/context/auth-context";
 import { TooltipPortal } from "@radix-ui/react-tooltip";
 import { cn } from "@/lib/utils";
-import * as LuIcons from "react-icons/lu";
-import IconPicker, { IconName, IconRenderer } from "../icons/IconPicker";
-import { isValidIconName } from "@/utils/iconUtil";
+import IconPicker, { IconName, LucideIcon } from "../icons/IconPicker";
+import useLucideIcons from "@/hooks/use-lucide-icons";
 import {
   MobilePage,
   MobilePageContent,
@@ -181,14 +180,7 @@ export function CameraGroupSelector({ className }: CameraGroupSelectorProps) {
             setGroup(name, group != "default");
           }}
         >
-          <IconRenderer
-            icon={
-              isValidIconName(config.icon)
-                ? LuIcons[config.icon]
-                : LuIcons.LuFolder
-            }
-            className="size-5"
-          />
+          <LucideIcon name={config.icon} className="size-5" />
         </Button>
       )),
     ];
@@ -269,14 +261,7 @@ export function CameraGroupSelector({ className }: CameraGroupSelectorProps) {
                     onMouseEnter={() => showTooltip(name)}
                     onMouseLeave={() => showTooltip(undefined)}
                   >
-                    <IconRenderer
-                      icon={
-                        isValidIconName(config.icon)
-                          ? LuIcons[config.icon]
-                          : LuIcons.LuFolder
-                      }
-                      className="size-4"
-                    />
+                    <LucideIcon name={config.icon} className="size-4" />
                   </Button>
                 </TooltipTrigger>
                 <TooltipPortal>
@@ -758,6 +743,8 @@ export function CameraGroupEdit({
 
   const birdseyeConfig = useMemo(() => config?.birdseye, [config]);
 
+  const { data: lucideIcons } = useLucideIcons();
+
   const formSchema = z.object({
     name: z
       .string()
@@ -793,7 +780,7 @@ export function CameraGroupEdit({
     icon: z
       .string()
       .min(1, { message: "You must select an icon." })
-      .refine((value) => Object.keys(LuIcons).includes(value), {
+      .refine((value) => !lucideIcons || value in lucideIcons, {
         message: "Invalid icon",
       }),
   });
@@ -978,7 +965,7 @@ export function CameraGroupEdit({
                                   !(field.value && field.value.includes(camera))
                                 }
                               >
-                                <LuIcons.LuSettings
+                                <LuSettings
                                   className={cn(
                                     field.value && field.value.includes(camera)
                                       ? "text-primary"
@@ -1028,12 +1015,7 @@ export function CameraGroupEdit({
               <FormLabel>{t("group.icon")}</FormLabel>
               <FormControl>
                 <IconPicker
-                  selectedIcon={{
-                    name: field.value,
-                    Icon: field.value
-                      ? LuIcons[field.value as IconName]
-                      : undefined,
-                  }}
+                  selectedIcon={{ name: field.value }}
                   setSelectedIcon={(newIcon) => {
                     field.onChange(newIcon?.name ?? undefined);
                   }}
