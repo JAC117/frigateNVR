@@ -38,7 +38,6 @@ from frigate.util.recording_coverage import (
     known_video_codecs,
     realized_timelines,
     recording_overlap,
-    resolve_coverage,
     stream_media_summary,
 )
 from frigate.util.time import get_dst_transitions
@@ -333,7 +332,11 @@ def recordings_summary(camera_name: str, timezone: str = "UTC"):
     dependencies=[Depends(require_camera_access)],
 )
 async def recordings_coverage(
-    camera_name: str, after: float, before: float, timelines: bool = False
+    request: Request,
+    camera_name: str,
+    after: float,
+    before: float,
+    timelines: bool = False,
 ):
     """Returns merged recording coverage spans plus codec compatibility.
 
@@ -341,7 +344,7 @@ async def recordings_coverage(
     appears across the range's rows, the case where the merged vod route
     degrades to a single-stream manifest.
     """
-    intervals = resolve_coverage(camera_name, after, before)
+    intervals = request.app.coverage_cache.resolve(camera_name, after, before)
 
     content = {
         "spans": coverage_spans(intervals),
@@ -490,6 +493,7 @@ async def no_recordings(
     """,
 )
 def delete_recordings(
+    request: Request,
     start: float = PathParam(..., description="Start timestamp (unix)"),
     end: float = PathParam(..., description="End timestamp (unix)"),
     params: RecordingsDeleteQueryParams = Depends(),
@@ -582,6 +586,8 @@ def delete_recordings(
             Recordings.delete().where(
                 Recordings.id << recording_ids_list[i : i + max_deletes]
             ).execute()
+
+        request.app.coverage_cache.clear()
 
     message = f"Successfully deleted {deleted_count} recording(s)."
 

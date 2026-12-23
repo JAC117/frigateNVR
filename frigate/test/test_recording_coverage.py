@@ -4,6 +4,7 @@ import asyncio
 import json
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from peewee import SqliteDatabase
 
@@ -12,6 +13,7 @@ from frigate.const import MAX_SEGMENT_DURATION
 from frigate.models import Recordings
 from frigate.util.media import parse_playback_index
 from frigate.util.recording_coverage import (
+    CoverageCache,
     _rows_query,
     coverage_spans,
     null_audio_glitches,
@@ -577,3 +579,59 @@ class TestParsePlaybackIndex(unittest.TestCase):
         )
         assert keyframes == [0]
         assert audio_duration == 0.064
+
+
+class TestCoverageCache(CoverageDbTestCase):
+    def setUp(self):
+        super().setUp()
+        self.cache = CoverageCache()
+        self.now = 100.0
+        clock = patch(
+            "frigate.util.recording_coverage.time.monotonic", lambda: self.now
+        )
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def _rows(self, after=1000, before=1100, camera="front_door"):
+        intervals = self.cache.resolve(camera, after, before)
+        return [interval.main.path for interval in intervals]
+
+    def test_new_recordings_are_noticed_after_a_while(self):
+        self._insert("a", 1000, 1010, "main")
+        self.assertEqual(self._rows(), ["/tmp/a.mp4"])
+        self._insert("b", 1010, 1020, "main")
+
+        self.now += CoverageCache.MAX_AGE_S - 1
+        self.assertEqual(self._rows(), ["/tmp/a.mp4"])
+
+        # using it doesn't keep it fresh
+        self.now += 1
+        self.assertEqual(self._rows(), ["/tmp/a.mp4", "/tmp/b.mp4"])
+
+    def test_first_recording_is_noticed_immediately(self):
+        self.assertEqual(self._rows(), [])
+        self._insert("a", 1000, 1010, "main")
+        self.assertEqual(self._rows(), ["/tmp/a.mp4"])
+
+    def test_cameras_and_ranges_are_kept_apart(self):
+        self._insert("a", 1000, 1010, "main")
+        self._insert("b", 1010, 1020, "main")
+        self._insert("c", 1000, 1010, "main", camera="back_door")
+
+        for _ in range(2):
+            self.assertEqual(self._rows(), ["/tmp/a.mp4", "/tmp/b.mp4"])
+            self.assertEqual(self._rows(before=1010), ["/tmp/a.mp4"])
+            self.assertEqual(self._rows(camera="back_door"), ["/tmp/c.mp4"])
+
+    def test_only_recent_ranges_are_held(self):
+        self._insert("a", 1000, 1010, "main")
+
+        for i in range(CoverageCache.MAX_RANGES + 5):
+            self.now += 0.1
+            self._rows(before=1100 + i)
+
+        self.assertEqual(len(self.cache._ranges), CoverageCache.MAX_RANGES)
+
+        self.now += CoverageCache.MAX_AGE_S
+        self._rows()
+        self.assertEqual(len(self.cache._ranges), 1)
