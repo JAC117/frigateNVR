@@ -513,54 +513,67 @@ class TestVodAudioCutShort(CoverageDbTestCase):
         assert timeline[0]["duration"] > 0
 
 
+def _packet(
+    codec_type: str, index: int, pts: str, duration: str | None, flags: str
+) -> dict:
+    packet = {
+        "codec_type": codec_type,
+        "stream_index": index,
+        "pts_time": pts,
+        "flags": flags,
+    }
+
+    # ffprobe leaves a field out when it has no value
+    if duration is not None:
+        packet["duration_time"] = duration
+
+    return packet
+
+
 class TestParsePlaybackIndex(unittest.TestCase):
     def test_splits_video_keyframes_from_audio_duration(self):
-        output = "\n".join(
+        keyframes, audio_duration = parse_playback_index(
             [
-                "video,0,0.000000,0.040000,K__",
-                "audio,1,0.000000,0.064000,K__",
-                "video,0,0.040000,0.040000,___",
-                "audio,1,0.064000,0.064000,K__",
-                "video,0,1.000000,0.040000,K__",
-                "audio,1,0.128000,N/A,K__",
+                _packet("video", 0, "0.000000", "0.040000", "K__"),
+                _packet("audio", 1, "0.000000", "0.064000", "K__"),
+                _packet("video", 0, "0.040000", "0.040000", "___"),
+                _packet("audio", 1, "0.064000", "0.064000", "K__"),
+                _packet("video", 0, "1.000000", "0.040000", "K__"),
+                _packet("audio", 1, "0.128000", None, "K__"),
             ]
         )
-        keyframes, audio_duration = parse_playback_index(output)
         assert keyframes == [0, 1000]
         assert audio_duration == 0.128
 
     def test_no_audio_packets_reports_zero(self):
         keyframes, audio_duration = parse_playback_index(
-            "video,0,0.000000,0.040000,K__"
+            [_packet("video", 0, "0.000000", "0.040000", "K__")]
         )
         assert keyframes == [0]
         assert audio_duration == 0.0
 
     def test_only_first_video_and_audio_streams_count(self):
-        output = "\n".join(
+        keyframes, audio_duration = parse_playback_index(
             [
-                "video,1,0.000000,0.100000,K__",
-                "video,0,0.000000,0.040000,K__",
-                "audio,3,0.000000,0.064000,K__",
-                "audio,2,0.000000,0.064000,K__",
-                "video,1,2.500000,0.100000,K__",
-                "video,0,1.000000,0.040000,K__",
-                "audio,3,0.064000,0.064000,K__",
+                _packet("video", 1, "0.000000", "0.100000", "K__"),
+                _packet("video", 0, "0.000000", "0.040000", "K__"),
+                _packet("audio", 3, "0.000000", "0.064000", "K__"),
+                _packet("audio", 2, "0.000000", "0.064000", "K__"),
+                _packet("video", 1, "2.500000", "0.100000", "K__"),
+                _packet("video", 0, "1.000000", "0.040000", "K__"),
+                _packet("audio", 3, "0.064000", "0.064000", "K__"),
             ]
         )
-        keyframes, audio_duration = parse_playback_index(output)
         assert keyframes == [0, 1000]
         assert audio_duration == 0.064
 
     def test_packet_with_side_data_counts(self):
-        # ffprobe appends a field for a packet's side data, such as the
-        # skip samples on a lone AAC packet left after audio stops
-        output = "\n".join(
-            [
-                "video,0,0.000000,0.040000,K__",
-                "audio,1,-17.023937,0.064000,K__,",
-            ]
+        # ffprobe adds a list for a packet's side data, such as the skip
+        # samples on a lone AAC packet left after audio stops
+        packet = _packet("audio", 1, "-17.023937", "0.064000", "K__")
+        packet["side_data_list"] = [{}]
+        keyframes, audio_duration = parse_playback_index(
+            [_packet("video", 0, "0.000000", "0.040000", "K__"), packet]
         )
-        keyframes, audio_duration = parse_playback_index(output)
         assert keyframes == [0]
         assert audio_duration == 0.064

@@ -4,14 +4,17 @@ import asyncio
 import contextlib
 import datetime
 import errno
+import json
 import logging
 import os
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from peewee import DatabaseError, chunked
 
+from frigate.config import FfmpegConfig
 from frigate.const import (
     CLIPS_DIR,
     DEFAULT_FFMPEG_VERSION,
@@ -27,6 +30,7 @@ from frigate.models import (
     RecordingsToDelete,
     ReviewSegment,
 )
+from frigate.util.services import get_video_properties
 
 logger = logging.getLogger(__name__)
 
@@ -939,66 +943,123 @@ def sync_all_media(
     return results
 
 
-async def get_playback_index(path: str) -> tuple[list[int] | None, float | None]:
-    """Get the video keyframe offsets (ms from segment start) and audio length of an mp4.
-
-    Runs at record time so playback never needs to probe. The audio length
-    is the summed duration of the audio samples. nginx-vod ignores edit
-    lists, so it plays late-starting audio from zero. Returns (None, None)
-    if ffprobe fails, so the caller stores NULL and playback falls back to
-    serving whole files.
-    """
+async def _run_segment_ffprobe(path: str) -> bytes | None:
+    """Read the streams, duration, and packets of a segment, or None on failure."""
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             FFPROBE_PATH,
             "-show_entries",
-            "packet=codec_type,stream_index,pts_time,duration_time,flags",
+            "packet=codec_type,stream_index,pts_time,duration_time,flags"
+            ":stream=codec_type,codec_name,width,height,sample_rate"
+            ":format=duration",
             "-of",
-            "csv=p=0",
+            "json=compact=1",
             "-loglevel",
             "error",
             path,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=6)
     except (TimeoutError, FileNotFoundError):
         if proc is not None and proc.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(proc.communicate(), timeout=2)
-        return None, None
+        return None
 
-    if proc.returncode != 0:
-        return None, None
-
-    return parse_playback_index(stdout.decode())
+    return stdout if proc.returncode == 0 else None
 
 
-def parse_playback_index(output: str) -> tuple[list[int], float]:
-    """Parse ffprobe packet CSV (codec_type,stream_index,pts_time,duration_time,flags).
+async def probe_segment(ffmpeg: FfmpegConfig, path: str) -> dict[str, Any]:
+    """Get the properties and playback index of a recording segment.
+
+    Runs at record time so playback never needs to probe. Every segment is
+    probed, so this reads everything with a single ffprobe.
+
+    Args:
+        ffmpeg: Config of the ffmpeg to fall back to
+        path: Path of the segment
+
+    Returns:
+        What get_video_properties returns, plus keyframes, the video keyframe
+        offsets in ms from the segment start, and audio_duration, the summed
+        duration of the audio samples in seconds. nginx-vod ignores edit lists,
+        so it plays late-starting audio from zero. Both are None if they can't
+        be read, so the caller stores NULL and playback falls back to serving
+        whole files.
+    """
+    output = await _run_segment_ffprobe(path)
+    segment_info = parse_segment_probe(output) if output is not None else None
+
+    if segment_info is not None:
+        return segment_info
+
+    # a damaged segment can still be playable without an index
+    return {
+        **await get_video_properties(ffmpeg, path, get_duration=True),
+        "keyframes": None,
+        "audio_duration": None,
+    }
+
+
+def parse_segment_probe(output: bytes) -> dict[str, Any] | None:
+    """Parse the ffprobe JSON of a segment, or None without video or a duration."""
+    try:
+        data = json.loads(output)
+        duration = float(data["format"]["duration"])
+    except (ValueError, KeyError):
+        return None
+
+    streams = data.get("streams", [])
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+
+    if video is None:
+        return None
+
+    try:
+        audio_rate = int(audio["sample_rate"]) if audio else None
+    except (KeyError, ValueError):
+        audio_rate = None
+
+    keyframes, audio_duration = parse_playback_index(data.get("packets", []))
+
+    return {
+        "has_valid_video": True,
+        "width": int(video.get("width", 0)),
+        "height": int(video.get("height", 0)),
+        "duration": duration,
+        "video_codec": video.get("codec_name"),
+        "has_audio": audio is not None,
+        "audio_rate": audio_rate,
+        "audio_codec": audio.get("codec_name") if audio else None,
+        "keyframes": keyframes,
+        "audio_duration": audio_duration,
+    }
+
+
+def parse_playback_index(packets: Iterable[dict[str, Any]]) -> tuple[list[int], float]:
+    """Get the keyframe offsets and audio length from ffprobe's packets.
 
     Only the first video and first audio stream count, matching the tracks
     nginx-vod serves.
     """
     keyframes: dict[int, list[int]] = {}
     audio: dict[int, float] = {}
-    for line in output.strip().splitlines():
-        parts = line.strip().split(",")
-        if len(parts) < 5:
-            continue
-        codec_type, index_str, ts_str, dur_str, flags = parts[:5]
+    for packet in packets:
+        # ffprobe leaves out the fields of a packet that it doesn't know
         try:
-            index = int(index_str)
-            if codec_type == "video":
+            index = packet["stream_index"]
+            if packet["codec_type"] == "video":
                 stream = keyframes.setdefault(index, [])
-                if "K" in flags:
-                    stream.append(int(float(ts_str) * 1000))
-            elif codec_type == "audio":
-                audio[index] = audio.get(index, 0.0) + float(dur_str)
-        except ValueError:
+                if "K" in packet["flags"]:
+                    stream.append(int(float(packet["pts_time"]) * 1000))
+            elif packet["codec_type"] == "audio":
+                audio[index] = audio.get(index, 0.0) + float(packet["duration_time"])
+        except (KeyError, ValueError):
             continue
 
     return (

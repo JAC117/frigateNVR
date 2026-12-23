@@ -43,9 +43,8 @@ from frigate.const import (
 from frigate.models import Recordings, ReviewSegment
 from frigate.notices import raise_notice
 from frigate.review.types import SeverityEnum
-from frigate.util.media import REMUX_FFMPEG_PATH, get_playback_index
+from frigate.util.media import REMUX_FFMPEG_PATH, probe_segment
 from frigate.util.ownership import chown_to_runtime
-from frigate.util.services import get_video_properties
 
 logger = logging.getLogger(__name__)
 
@@ -668,9 +667,7 @@ class RecordingMaintainer(threading.Thread):
             start_time = end_time - datetime.timedelta(seconds=duration)
         else:
             async with self.probe_semaphore:
-                segment_info = await get_video_properties(
-                    self.config.ffmpeg, cache_path, get_duration=True
-                )
+                segment_info = await probe_segment(self.config.ffmpeg, cache_path)
 
             if not segment_info.get("has_valid_video", False):
                 logger.warning(
@@ -689,14 +686,13 @@ class RecordingMaintainer(threading.Thread):
             audio_rate = segment_info.get("audio_rate")
             audio_codec = segment_info.get("audio_codec")
             video_codec = segment_info.get("video_codec")
+            # playback snaps mid-file entry points against these offsets
+            # instead of probing files on demand
+            keyframes = segment_info.get("keyframes")
+            audio_duration = segment_info.get("audio_duration")
 
             # ensure duration is within expected length
             if 0 < duration < MAX_SEGMENT_DURATION:
-                # playback snaps mid-file entry points against these offsets
-                # instead of probing files on demand
-                async with self.probe_semaphore:
-                    keyframes, audio_duration = await get_playback_index(cache_path)
-
                 if previous_start is not None:
                     await previous_start.wait()
 
