@@ -75,7 +75,6 @@ class TestEndedObjectImages(unittest.TestCase):
         processor.stop_event = threading.Event()
         processor.camera_states = {}
         processor.camera_states_lock = threading.Lock()
-        processor.camera_activity = {}
         processor.image_writer = ThreadPoolExecutor(max_workers=1)
         processor.ended_objects = deque()
         processor.create_camera_state(CAMERA)

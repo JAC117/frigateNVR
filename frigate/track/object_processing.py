@@ -38,7 +38,6 @@ from frigate.config.camera.updater import (
 )
 from frigate.const import (
     FAST_QUEUE_TIMEOUT,
-    UPDATE_CAMERA_ACTIVITY,
     UPSERT_REVIEW_SEGMENT,
 )
 from frigate.events.types import EventStateEnum, EventTypeEnum
@@ -132,7 +131,6 @@ class TrackedObjectProcessor(threading.Thread):
         )
         self.ended_objects: deque[EndedObject] = deque()
 
-        self.camera_activity: dict[str, dict[str, Any]] = {}
         self.ongoing_manual_events: dict[str, str] = {}
 
         # {
@@ -268,13 +266,6 @@ class TrackedObjectProcessor(threading.Thread):
 
             return False
 
-        def camera_activity(camera: str, activity: dict[str, Any]) -> None:
-            last_activity = self.camera_activity.get(camera)
-
-            if not last_activity or activity != last_activity:
-                self.camera_activity[camera] = activity
-                self.requestor.send_data(UPDATE_CAMERA_ACTIVITY, self.camera_activity)
-
         camera_state = CameraState(
             camera, self.config, self.frame_manager, self.ptz_autotracker_thread
         )
@@ -283,7 +274,11 @@ class TrackedObjectProcessor(threading.Thread):
         camera_state.on("update", update)
         camera_state.on("end", end)
         camera_state.on("snapshot", snapshot)
-        camera_state.on("camera_activity", camera_activity)
+        # called directly, since sending it to the dispatcher would wait for any
+        # database work that its thread is doing for other processes
+        camera_state.on(
+            "camera_activity", self.dispatcher.camera_activity.update_activity
+        )
 
         with self.camera_states_lock:
             self.camera_states[camera] = camera_state
@@ -850,10 +845,8 @@ class TrackedObjectProcessor(threading.Thread):
                     with self.camera_states_lock:
                         self.camera_states.pop(camera)
 
-                    self.camera_activity.pop(camera, None)
+                    self.dispatcher.camera_activity.remove_camera(camera)
                     self.last_motion_detected.pop(camera, None)
-
-                self.requestor.send_data(UPDATE_CAMERA_ACTIVITY, self.camera_activity)
 
             # a replay camera recycled onto another scene's model needs new state
             for camera in updated_topics.get("refresh", []):
