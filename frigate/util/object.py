@@ -28,6 +28,7 @@ from frigate.util.image import (
     yuv_region_2_bgr,
     yuv_region_2_rgb,
     yuv_region_2_yuv,
+    yuv_resize,
 )
 
 logger = logging.getLogger(__name__)
@@ -287,6 +288,44 @@ def get_min_region_size(model_config: ModelConfig) -> int:
 
 
 def create_tensor_input(frame, model_config: ModelConfig, region):
+    """Get a region of a frame as the input of a model.
+
+    Args:
+        frame: The I420 frame
+        model_config: The model that the input is for
+        region: The square region as x1, y1, x2, y2
+
+    Returns:
+        The region with the size and pixel format of the model
+    """
+    color_conversion = {
+        PixelFormatEnum.rgb: cv2.COLOR_YUV2RGB_I420,
+        PixelFormatEnum.bgr: cv2.COLOR_YUV2BGR_I420,
+    }.get(model_config.input_pixel_format)
+    size = region[2] - region[0]
+
+    # a large region has many times the pixels of the input, so resize it before
+    # converting its color. regions that extend past the frame need padding
+    if (
+        color_conversion is not None
+        and size == region[3] - region[1]
+        and size > model_config.width
+        and size > model_config.height
+        and model_config.width % 2 == 0
+        and model_config.height % 2 == 0
+        and min(region[:2]) >= 0
+        and region[2] <= frame.shape[1]
+        and region[3] <= frame.shape[0] * 2 // 3
+    ):
+        resized_frame = yuv_resize(
+            frame,
+            region,
+            model_config.width,
+            model_config.height,
+            cv2.INTER_LINEAR,
+        )
+        return np.expand_dims(cv2.cvtColor(resized_frame, color_conversion), axis=0)
+
     if model_config.input_pixel_format == PixelFormatEnum.rgb:
         cropped_frame = yuv_region_2_rgb(frame, region)
     elif model_config.input_pixel_format == PixelFormatEnum.bgr:
