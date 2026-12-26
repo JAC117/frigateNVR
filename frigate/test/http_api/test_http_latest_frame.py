@@ -26,6 +26,23 @@ class TestHttpLatestFrame(BaseTestHttp):
         cache_dir_patch.start()
         self.addCleanup(cache_dir_patch.stop)
 
+    def test_height_is_known_before_the_frame_is_converted(self):
+        """Converting all of a large frame to shrink it afterwards is slow."""
+        processor = self.app.detected_frames_processor
+        processor.get_current_frame.return_value = np.zeros((90, 160, 3), np.uint8)
+        processor.get_current_frame_time.return_value = 9999999999.0
+
+        with AuthTestClient(self.app) as client:
+            response = client.get("/front_door/latest.png?height=90")
+
+        self.assertEqual(response.status_code, 200)
+        camera, draw_options, height = processor.get_current_frame.call_args.args
+        self.assertEqual((camera, height), ("front_door", 90))
+        self.assertFalse(any(draw_options.values()))
+
+        image = cv2.imdecode(np.frombuffer(response.content, np.uint8), 1)
+        self.assertEqual(image.shape, (90, 160, 3))
+
     def test_latest_frame_fallback_to_preview(self):
         camera = "front_door"
         # 1. Mock frame processor to return None (simulating offline/missing frame)

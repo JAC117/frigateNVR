@@ -36,7 +36,6 @@ from frigate.const import (
     UPDATE_AUDIO_ACTIVITY,
     UPDATE_AUDIO_TRANSCRIPTION_STATE,
     UPDATE_BIRDSEYE_LAYOUT,
-    UPDATE_CAMERA_ACTIVITY,
     UPDATE_EMBEDDINGS_REINDEX_PROGRESS,
     UPDATE_EVENT_DESCRIPTION,
     UPDATE_JOB_STATE,
@@ -166,8 +165,9 @@ class Dispatcher:
 
     def _build_camera_activity_snapshot(self) -> tuple[dict[str, Any], dict[str, Any]]:
         """Build the current runtime activity snapshot for reconnect consumers."""
+        # copied since the config is added to each status below
         camera_status = {
-            camera: status
+            camera: status.copy()
             for camera, status in self.camera_activity.last_camera_activity.copy().items()
             if camera in self.config.cameras
         }
@@ -312,9 +312,6 @@ class Dispatcher:
                 ReviewSegment.end_time.is_null(True)
             ).execute()
 
-        def handle_update_camera_activity() -> None:
-            self.camera_activity.update_activity(payload)
-
         def handle_update_audio_activity() -> None:
             self.audio_activity.update_activity(payload)
 
@@ -426,7 +423,6 @@ class Dispatcher:
             INSERT_PREVIEW: handle_insert_preview,
             UPSERT_REVIEW_SEGMENT: handle_upsert_review_segment,
             CLEAR_ONGOING_REVIEW_SEGMENTS: handle_clear_ongoing_review_segments,
-            UPDATE_CAMERA_ACTIVITY: handle_update_camera_activity,
             UPDATE_AUDIO_ACTIVITY: handle_update_audio_activity,
             EXPIRE_AUDIO_ACTIVITY: handle_expire_audio_activity,
             UPDATE_EVENT_DESCRIPTION: handle_update_event_description,

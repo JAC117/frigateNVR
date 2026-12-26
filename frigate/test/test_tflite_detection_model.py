@@ -1,11 +1,23 @@
 """Tests for the TFLite detection model shared by the TFLite detectors."""
 
+import os
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
+import flatbuffers
 import numpy as np
+from flatbuffers import flexbuffers
 
 from frigate.detectors.detector_config import ModelConfig, ModelTypeEnum
-from frigate.detectors.detector_utils import TFLiteDetectionModel
+from frigate.detectors.detector_utils import (
+    Interpreter,
+    TFLiteDetectionModel,
+    raise_ssd_score_threshold,
+)
+from frigate.detectors.plugins.edgetpu_tfl import EdgeTpuTfl
 
 
 class FakeInterpreter:
@@ -223,6 +235,258 @@ class TestTFLiteDetectionModel(unittest.TestCase):
             TFLiteDetectionModel(interpreter, model_with_type(ModelTypeEnum.ssd), "cpu")
 
         self.assertIn("compiled for the EdgeTPU", logs.output[0])
+
+
+# candidates of the SSD model below, and its classes including the background
+SSD_CANDIDATES = 200
+SSD_CLASSES = 4
+POST_PROCESS_OP = "TFLite_Detection_PostProcess"
+
+
+def build_ssd_model(
+    score_threshold: float,
+    op_name: str = POST_PROCESS_OP,
+    options: bytes | None = None,
+) -> bytes:
+    """Build a TFLite model of only the post processing that SSD models end in.
+
+    Its inputs are the raw boxes and class scores, which an accelerator would
+    provide. The field numbers are from TFLite's schema.fbs.
+    """
+    builder = flatbuffers.Builder(1024)
+
+    def table(fields: dict[int, tuple[str, int]], size: int) -> int:
+        builder.StartObject(size)
+        for slot, (kind, value) in fields.items():
+            if kind == "offset":
+                builder.PrependUOffsetTRelativeSlot(slot, value, 0)
+            elif kind == "int8":
+                builder.PrependInt8Slot(slot, value, 0)
+            else:
+                builder.PrependUint32Slot(slot, value, 0)
+        return builder.EndObject()
+
+    def tables(offsets: list[int]) -> tuple[str, int]:
+        builder.StartVector(4, len(offsets), 4)
+        for offset in reversed(offsets):
+            builder.PrependUOffsetTRelative(offset)
+        return ("offset", builder.EndVector())
+
+    def numbers(values: list[int]) -> tuple[str, int]:
+        return ("offset", builder.CreateNumpyVector(np.array(values, np.int32)))
+
+    if options is None:
+        options = flexbuffers.Dumps(
+            {
+                "max_detections": 20,
+                "max_classes_per_detection": 1,
+                # stored as 32 bits, like the converter does
+                "nms_score_threshold": float(np.float32(score_threshold)),
+                "nms_iou_threshold": 0.5,
+                "num_classes": SSD_CLASSES - 1,
+                "y_scale": 10.0,
+                "x_scale": 10.0,
+                "h_scale": 5.0,
+                "w_scale": 5.0,
+            }
+        )
+
+    centers = np.random.default_rng(1).random((SSD_CANDIDATES, 2))
+    anchors = np.hstack((centers, np.full_like(centers, 0.2))).astype(np.float32)
+    buffers = tables(
+        [
+            table({}, 1),
+            table(
+                {
+                    0: (
+                        "offset",
+                        builder.CreateNumpyVector(
+                            np.frombuffer(anchors.tobytes(), np.uint8)
+                        ),
+                    )
+                },
+                1,
+            ),
+        ]
+    )
+    shapes = [
+        [1, SSD_CANDIDATES, 4],
+        [1, SSD_CANDIDATES, SSD_CLASSES],
+        [SSD_CANDIDATES, 4],
+        [1, 20, 4],
+        [1, 20],
+        [1, 20],
+        [1],
+    ]
+    # tensors are float32, which is type 0, and only the anchors have a buffer
+    tensors = tables(
+        [
+            table({0: numbers(shape), 2: ("uint32", int(i == 2))}, 5)
+            for i, shape in enumerate(shapes)
+        ]
+    )
+    operators = tables(
+        [
+            table(
+                {
+                    1: numbers([0, 1, 2]),
+                    2: numbers([3, 4, 5, 6]),
+                    5: (
+                        "offset",
+                        builder.CreateNumpyVector(np.frombuffer(options, np.uint8)),
+                    ),
+                },
+                7,
+            )
+        ]
+    )
+    subgraphs = tables(
+        [
+            table(
+                {
+                    0: tensors,
+                    1: numbers([0, 1]),
+                    2: numbers([3, 4, 5, 6]),
+                    3: operators,
+                },
+                5,
+            )
+        ]
+    )
+    # 32 is the code of a custom op
+    op_code = table(
+        {
+            0: ("int8", 32),
+            1: ("offset", builder.CreateString(op_name)),
+            3: ("uint32", 32),
+        },
+        4,
+    )
+    builder.Finish(
+        table(
+            {0: ("uint32", 3), 1: tables([op_code]), 2: subgraphs, 4: buffers},
+            5,
+        ),
+        b"TFL3",
+    )
+    return bytes(builder.Output())
+
+
+class TestRaiseSsdScoreThreshold(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        self.path = os.path.join(tmp_dir.name, "model.tflite")
+
+    def _raise(self, content: bytes, threshold: float = 0.39) -> bytes | None:
+        Path(self.path).write_bytes(content)
+        return raise_ssd_score_threshold(self.path, threshold)
+
+    def _detect(
+        self, content: bytes, boxes: np.ndarray, scores: np.ndarray
+    ) -> tuple[np.ndarray, int]:
+        """Get a model's detections, and how many boxes its last op output."""
+        interpreter = Interpreter(model_content=content)
+        model = TFLiteDetectionModel(
+            interpreter, model_with_type(ModelTypeEnum.ssd), "edgetpu"
+        )
+
+        for details, value in zip(interpreter.get_input_details(), (boxes, scores)):
+            interpreter.set_tensor(details["index"], value)
+
+        interpreter.invoke()
+        count = interpreter.get_tensor(model.tensor_output_details[3]["index"])
+        return model._post_process_ssd(), int(count[0])
+
+    def test_detections_are_unchanged(self) -> None:
+        """Runs TFLite's own op, since the point is what it does differently."""
+        original = build_ssd_model(1e-8)
+        raised = self._raise(original)
+        self.assertIsNotNone(raised)
+        rng = np.random.default_rng(0)
+        found = 0
+
+        for highest in (0.0, 0.3, 0.45, 0.7, 1.0):
+            with self.subTest(highest=highest):
+                boxes = rng.normal(0, 1, (1, SSD_CANDIDATES, 4)).astype(np.float32)
+                scores = rng.random((1, SSD_CANDIDATES, SSD_CLASSES)) ** 4 * highest
+                scores = scores.astype(np.float32)
+
+                expected, all_boxes = self._detect(original, boxes, scores)
+                detections, boxes_left = self._detect(raised, boxes, scores)
+
+                np.testing.assert_array_equal(detections, expected)
+                self.assertLessEqual(boxes_left, all_boxes)
+                found += np.count_nonzero(expected[:, 1])
+
+                if highest < 0.39:
+                    self.assertEqual(boxes_left, 0)
+
+        self.assertGreater(found, 20)
+
+    def test_nothing_else_in_the_model_changes(self) -> None:
+        original = build_ssd_model(1e-8)
+        raised = self._raise(original)
+
+        changed = [i for i, (a, b) in enumerate(zip(original, raised)) if a != b]
+        self.assertEqual(len(raised), len(original))
+        self.assertLessEqual(changed[-1] - changed[0], 3)
+
+    def test_higher_threshold_is_kept(self) -> None:
+        self.assertIsNone(self._raise(build_ssd_model(0.5)))
+
+    def test_other_files_are_left_for_the_interpreter(self) -> None:
+        for name, content in (
+            ("no post processing", build_ssd_model(1e-8, op_name="edgetpu-custom-op")),
+            ("not a tflite model", b"not a model"),
+            ("empty", b""),
+            ("cut off", build_ssd_model(1e-8)[:60]),
+            ("options are not a map", build_ssd_model(1e-8, options=b"\x01\x04\x01")),
+            (
+                "no threshold in the options",
+                build_ssd_model(1e-8, options=flexbuffers.Dumps({"num_classes": 3})),
+            ),
+        ):
+            with self.subTest(name):
+                self.assertIsNone(self._raise(content))
+
+        self.assertIsNone(raise_ssd_score_threshold(self.path + ".missing", 0.39))
+
+    def test_edgetpu_loads_the_raised_model(self) -> None:
+        config = SimpleNamespace(
+            device="usb",
+            model=SimpleNamespace(
+                **{**model_with_type(ModelTypeEnum.ssd).model_dump(), "path": self.path}
+            ),
+        )
+
+        for name, content, raised in (
+            ("ssd", build_ssd_model(1e-8), True),
+            ("other", build_ssd_model(1e-8, op_name="edgetpu-custom-op"), False),
+        ):
+            with (
+                self.subTest(name),
+                patch("frigate.detectors.plugins.edgetpu_tfl.load_delegate"),
+                patch(
+                    "frigate.detectors.plugins.edgetpu_tfl.TFLiteDetectionModel.__init__",
+                    MagicMock(return_value=None),
+                ),
+                patch(
+                    "frigate.detectors.plugins.edgetpu_tfl.Interpreter"
+                ) as interpreter,
+            ):
+                Path(self.path).write_bytes(content)
+                EdgeTpuTfl(config)
+
+                kwargs = interpreter.call_args.kwargs
+                # the interpreter only takes one of the two
+                self.assertEqual(kwargs["model_path"], None if raised else self.path)
+                # and the threshold has to be under the 0.4 Frigate filters by
+                self.assertEqual(
+                    kwargs["model_content"],
+                    raise_ssd_score_threshold(self.path, 0.39),
+                )
+                self.assertEqual(kwargs["model_content"] is not None, raised)
 
 
 if __name__ == "__main__":

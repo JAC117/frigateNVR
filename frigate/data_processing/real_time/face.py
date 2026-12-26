@@ -28,7 +28,7 @@ from frigate.data_processing.common.face.recognizer import (
 from frigate.types import TrackedObjectUpdateTypesEnum
 from frigate.util.builtin import EventsPerSecond, InferenceSpeed
 from frigate.util.file import trim_oldest_files
-from frigate.util.image import area, write_image
+from frigate.util.image import area, convert_yuv_crop, write_image
 from frigate.util.path import safe_join, sanitize_path_component
 
 from ..types import DataProcessorMetrics
@@ -146,9 +146,7 @@ class FaceRealTimeProcessor(RealTimeProcessorApi):
                 return
 
             # YuNet (cv2.FaceDetectorYN) is trained on BGR
-            bgr = cv2.cvtColor(frame, cv2.COLOR_YUV2BGR_I420)
-            left, top, right, bottom = person_box
-            person = bgr[top:bottom, left:right]
+            person = convert_yuv_crop(frame, person_box)
             detection = self.face_detector.detect(
                 person, self.face_config.detection_threshold
             )
@@ -202,12 +200,10 @@ class FaceRealTimeProcessor(RealTimeProcessorApi):
 
             face_box = attr_box
 
-            face_frame = cv2.cvtColor(frame, cv2.COLOR_YUV2BGR_I420)
-
-            face_frame = face_frame[
-                max(0, face_box[1]) : min(frame.shape[0], face_box[3]),
-                max(0, face_box[0]) : min(frame.shape[1], face_box[2]),
-            ]
+            face_frame = convert_yuv_crop(
+                frame,
+                (max(0, face_box[0]), max(0, face_box[1]), face_box[2], face_box[3]),
+            )
 
         if face_frame.size == 0:
             logger.debug(f"Empty face crop for {id}")

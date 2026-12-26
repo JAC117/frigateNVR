@@ -4,7 +4,9 @@ import json
 import logging
 import queue
 import threading
-from collections import defaultdict
+from collections import defaultdict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from enum import Enum
 from multiprocessing import Queue as MpQueue
 from multiprocessing.synchronize import Event as MpEvent
@@ -36,7 +38,6 @@ from frigate.config.camera.updater import (
 )
 from frigate.const import (
     FAST_QUEUE_TIMEOUT,
-    UPDATE_CAMERA_ACTIVITY,
     UPSERT_REVIEW_SEGMENT,
 )
 from frigate.events.types import EventStateEnum, EventTypeEnum
@@ -53,6 +54,41 @@ class ManualEventState(str, Enum):
     complete = "complete"
     start = "start"
     end = "end"
+
+
+@dataclass
+class EndedObject:
+    """An ended object that is published once its images are written."""
+
+    camera: str
+    obj: TrackedObject
+    frame_name: str
+    frame_time: float
+    snapshot_written: Future[bool]
+
+
+def write_object_images(obj: TrackedObject) -> bool:
+    """Write the thumbnail, and the snapshot if it has one, of an ended object.
+
+    Errors are only logged, since one image can be written without the other and
+    the object still has to end, or its event would stay in progress.
+
+    Returns:
+        Whether a snapshot was written
+    """
+    try:
+        obj.write_thumbnail_to_disk()
+    except Exception:
+        logger.exception("Failed to write thumbnail for %s", obj.obj_data["id"])
+
+    if not obj.has_snapshot:
+        return False
+
+    try:
+        return obj.write_snapshot_to_disk()
+    except Exception:
+        logger.exception("Failed to write snapshot for %s", obj.obj_data["id"])
+        return False
 
 
 class TrackedObjectProcessor(threading.Thread):
@@ -104,7 +140,13 @@ class TrackedObjectProcessor(threading.Thread):
         self.event_end_subscriber = EventEndSubscriber()
         self.sub_label_subscriber = EventMetadataSubscriber(EventMetadataTypeEnum.all)
 
-        self.camera_activity: dict[str, dict[str, Any]] = {}
+        # encoding a snapshot can take longer than the time between frames, and
+        # this thread handles the frames of every camera, so it can't wait on it
+        self.image_writer = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="tracked_object_images"
+        )
+        self.ended_objects: deque[EndedObject] = deque()
+
         self.ongoing_manual_events: dict[str, str] = {}
 
         # {
@@ -182,31 +224,24 @@ class TrackedObjectProcessor(threading.Thread):
             )
             obj.has_clip = self.should_retain_recording(camera_state.camera_config, obj)
 
-            # write thumbnail to disk if it will be saved as an event
-            if obj.has_snapshot or obj.has_clip:
-                obj.write_thumbnail_to_disk()
-
-            # write the snapshot to disk
-            if obj.has_snapshot:
-                obj.write_snapshot_to_disk()
-
             if not obj.false_positive:
-                message = {
-                    "before": obj.previous,
-                    "after": obj.to_dict(),
-                    "type": "end",
-                }
-                self.dispatcher.publish("events", json.dumps(message), retain=False)
                 self.ptz_autotracker_thread.end_object(camera, obj)
 
-            self.event_sender.publish(
-                (
-                    EventTypeEnum.tracked_object,
-                    EventStateEnum.end,
+            # only write images if the object will be saved as an event
+            if not obj.has_snapshot and not obj.has_clip:
+                self.publish_object_end(camera, obj, frame_name, frame_time)
+                return
+
+            # the images are read as soon as the end is published, so it is held
+            # until they are written
+            obj.pin_thumbnail_frame()
+            self.ended_objects.append(
+                EndedObject(
                     camera,
+                    obj,
                     frame_name,
-                    obj.to_dict(),
                     frame_time,
+                    self.image_writer.submit(write_object_images, obj),
                 )
             )
 
@@ -247,13 +282,6 @@ class TrackedObjectProcessor(threading.Thread):
 
             return False
 
-        def camera_activity(camera: str, activity: dict[str, Any]) -> None:
-            last_activity = self.camera_activity.get(camera)
-
-            if not last_activity or activity != last_activity:
-                self.camera_activity[camera] = activity
-                self.requestor.send_data(UPDATE_CAMERA_ACTIVITY, self.camera_activity)
-
         camera_state = CameraState(
             camera, self.config, self.frame_manager, self.ptz_autotracker_thread
         )
@@ -262,10 +290,72 @@ class TrackedObjectProcessor(threading.Thread):
         camera_state.on("update", update)
         camera_state.on("end", end)
         camera_state.on("snapshot", snapshot)
-        camera_state.on("camera_activity", camera_activity)
+        # called directly, since sending it to the dispatcher would wait for any
+        # database work that its thread is doing for other processes
+        camera_state.on(
+            "camera_activity", self.dispatcher.camera_activity.update_activity
+        )
 
         with self.camera_states_lock:
             self.camera_states[camera] = camera_state
+
+    def publish_object_end(
+        self,
+        camera: str,
+        obj: TrackedObject,
+        frame_name: str,
+        frame_time: float,
+        snapshot_failed: bool = False,
+    ) -> None:
+        """Publish that an object ended.
+
+        Args:
+            camera: Camera that the object was on
+            obj: The object that ended
+            frame_name: Name of the frame it ended on
+            frame_time: Time of the frame it ended on
+            snapshot_failed: If it should have a snapshot that wasn't written
+        """
+        if not obj.false_positive:
+            message = {
+                "before": obj.previous,
+                "after": obj.to_dict(),
+                "type": "end",
+            }
+            self.dispatcher.publish("events", json.dumps(message), retain=False)
+
+        self.event_sender.publish(
+            (
+                EventTypeEnum.tracked_object,
+                EventStateEnum.end,
+                camera,
+                frame_name,
+                {**obj.to_dict(), "snapshot_failed": snapshot_failed},
+                frame_time,
+            )
+        )
+
+    def publish_ended_objects(self, wait: bool = False) -> None:
+        """Publish the end of objects whose images have been written.
+
+        Args:
+            wait: Wait for images that are still being written
+        """
+        while self.ended_objects and (
+            wait or self.ended_objects[0].snapshot_written.done()
+        ):
+            ended = self.ended_objects.popleft()
+            snapshot_written = ended.snapshot_written.result()
+            snapshot_failed = ended.obj.has_snapshot and not snapshot_written
+            ended.obj.has_snapshot = snapshot_written
+
+            self.publish_object_end(
+                ended.camera,
+                ended.obj,
+                ended.frame_name,
+                ended.frame_time,
+                snapshot_failed,
+            )
 
     def should_save_snapshot(
         self, camera_config: CameraConfig, obj: TrackedObject
@@ -394,7 +484,10 @@ class TrackedObjectProcessor(threading.Thread):
             return {}
 
     def get_current_frame(
-        self, camera: str, draw_options: dict[str, Any] = {}
+        self,
+        camera: str,
+        draw_options: dict[str, Any] = {},
+        height: int | None = None,
     ) -> np.ndarray | None:
         if camera == "birdseye":
             if self.birdseye_yuv_shape is None:
@@ -407,7 +500,7 @@ class TrackedObjectProcessor(threading.Thread):
         if camera_state is None:
             return None
 
-        return camera_state.get_current_frame(draw_options)
+        return camera_state.get_current_frame(draw_options, height)
 
     def get_current_frame_time(self, camera: str) -> float:
         """Returns the latest frame time for a given camera."""
@@ -757,6 +850,8 @@ class TrackedObjectProcessor(threading.Thread):
 
     def run(self) -> None:
         while not self.stop_event.is_set():
+            self.publish_ended_objects()
+
             # check for config updates
             updated_topics = self.camera_config_subscriber.check_for_updates()
 
@@ -780,10 +875,8 @@ class TrackedObjectProcessor(threading.Thread):
                     with self.camera_states_lock:
                         self.camera_states.pop(camera)
 
-                    self.camera_activity.pop(camera, None)
+                    self.dispatcher.camera_activity.remove_camera(camera)
                     self.last_motion_detected.pop(camera, None)
-
-                self.requestor.send_data(UPDATE_CAMERA_ACTIVITY, self.camera_activity)
 
             # a replay camera recycled onto another scene's model needs new state
             for camera in updated_topics.get("refresh", []):
@@ -910,6 +1003,9 @@ class TrackedObjectProcessor(threading.Thread):
                 # the camera may have been removed while its event was pending
                 if camera_state is not None:
                     camera_state.finished(event_id)
+
+        self.publish_ended_objects(wait=True)
+        self.image_writer.shutdown()
 
         # shut down camera states
         for state in self.camera_states.values():

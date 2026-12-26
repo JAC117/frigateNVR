@@ -68,6 +68,7 @@ from frigate.util.image import (
 )
 from frigate.util.object import create_empty_regions_grid
 from frigate.util.recording_coverage import (
+    CoverageCache,
     build_spans,
     null_audio_glitches,
     plan_clip,
@@ -229,7 +230,7 @@ async def camera_ptz_info(request: Request, camera_name: str):
     dependencies=[Depends(require_camera_access)],
     description="Returns the latest frame from the specified camera in the requested format (jpg, png, webp). Falls back to preview frames if the camera is offline.",
 )
-async def latest_frame(
+def latest_frame(
     request: Request,
     camera_name: str,
     extension: Extension,
@@ -249,7 +250,9 @@ async def latest_frame(
 
     camera_config = request.app.frigate_config.cameras.get(camera_name)
     if camera_config is not None:
-        frame = frame_processor.get_current_frame(camera_name, draw_options)
+        frame = frame_processor.get_current_frame(
+            camera_name, draw_options, params.height
+        )
         retry_interval = float(camera_config.ffmpeg.retry_interval or 10)
 
         is_offline = False
@@ -691,6 +694,7 @@ async def _vod_response(
     end_ts: float,
     force_discontinuity: bool = False,
     stream_preference: str | None = None,
+    coverage_cache: CoverageCache | None = None,
 ) -> JSONResponse:
     """Build an nginx-vod mapping JSON for a camera over a timestamp range.
 
@@ -704,6 +708,8 @@ async def _vod_response(
         force_discontinuity: Emit HLS discontinuity markers between clips
         stream_preference: Pin the manifest to one stream type ("main" or
             "sub"), serving only that stream's recordings
+        coverage_cache: Where to look for the range's coverage before
+            resolving it. Access to the camera has to be checked first
     """
     logger.debug(
         "VOD: Generating VOD for %s from %s to %s with force_discontinuity=%s",
@@ -712,10 +718,11 @@ async def _vod_response(
         end_ts,
         force_discontinuity,
     )
+    resolve = coverage_cache.resolve if coverage_cache else resolve_coverage
     # rows contradicting their stream's audio composition are
     # truncated-shutdown glitches
     spans = build_spans(
-        null_audio_glitches(resolve_coverage(camera_name, start_ts, end_ts)),
+        null_audio_glitches(resolve(camera_name, start_ts, end_ts)),
         stream_preference,
     )
     needs_audio = sequence_needs_audio(spans)
@@ -839,13 +846,18 @@ async def _vod_response(
     description="Returns an HLS playlist for the specified timestamp-range on the specified camera. Append /master.m3u8 or /index.m3u8 for HLS playback.",
 )
 async def vod_ts(
+    request: Request,
     camera_name: str,
     start_ts: float,
     end_ts: float,
     force_discontinuity: bool = False,
 ):
     return await _vod_response(
-        camera_name, start_ts, end_ts, force_discontinuity=force_discontinuity
+        camera_name,
+        start_ts,
+        end_ts,
+        force_discontinuity=force_discontinuity,
+        coverage_cache=request.app.coverage_cache,
     )
 
 
@@ -854,10 +866,17 @@ async def vod_ts(
     dependencies=[Depends(require_camera_access)],
     description="Returns an HLS playlist for the specified date-time on the specified camera. Append /master.m3u8 or /index.m3u8 for HLS playback.",
 )
-async def vod_hour_no_timezone(year_month: str, day: int, hour: int, camera_name: str):
+async def vod_hour_no_timezone(
+    request: Request, year_month: str, day: int, hour: int, camera_name: str
+):
     """VOD for specific hour. Uses the default timezone (UTC)."""
     return await vod_hour(
-        year_month, day, hour, camera_name, get_localzone_name().replace("/", ",")
+        request,
+        year_month,
+        day,
+        hour,
+        camera_name,
+        get_localzone_name().replace("/", ","),
     )
 
 
@@ -867,7 +886,12 @@ async def vod_hour_no_timezone(year_month: str, day: int, hour: int, camera_name
     description="Returns an HLS playlist for the specified date-time (with timezone) on the specified camera. Append /master.m3u8 or /index.m3u8 for HLS playback.",
 )
 async def vod_hour(
-    year_month: str, day: int, hour: int, camera_name: str, tz_name: str
+    request: Request,
+    year_month: str,
+    day: int,
+    hour: int,
+    camera_name: str,
+    tz_name: str,
 ):
     parts = year_month.split("-")
     start_date = (
@@ -880,7 +904,7 @@ async def vod_hour(
     start_ts = start_date.timestamp()
     end_ts = end_date.timestamp()
 
-    return await vod_ts(camera_name, start_ts, end_ts)
+    return await vod_ts(request, camera_name, start_ts, end_ts)
 
 
 @router.get(
@@ -912,7 +936,9 @@ async def vod_event(
         if event.end_time is None
         else (event.end_time + padding)
     )
-    vod_response = await vod_ts(event.camera, event.start_time - padding, end_ts)
+    vod_response = await vod_ts(
+        request, event.camera, event.start_time - padding, end_ts
+    )
 
     # If the recordings are not found and the event started more than 5 minutes ago, set has_clip to false
     if (
@@ -931,6 +957,7 @@ async def vod_event(
     description="Returns an HLS playlist for a timestamp range with HLS discontinuity enabled. Append /master.m3u8 or /index.m3u8 for HLS playback.",
 )
 async def vod_clip(
+    request: Request,
     camera_name: str,
     start_ts: float,
     end_ts: float,
@@ -942,6 +969,7 @@ async def vod_clip(
         start_ts,
         end_ts,
         force_discontinuity=True,
+        coverage_cache=request.app.coverage_cache,
     )
 
 
@@ -954,6 +982,7 @@ async def vod_clip(
     description="Returns an HLS playlist pinned to one stream type (main or sub) for the specified timestamp-range on the specified camera. Append /master.m3u8 or /index.m3u8 for HLS playback.",
 )
 async def vod_ts_stream(
+    request: Request,
     camera_name: str,
     stream: VodStreamPreference,
     start_ts: float,
@@ -971,6 +1000,7 @@ async def vod_ts_stream(
         end_ts,
         force_discontinuity=force_discontinuity,
         stream_preference=stream.value,
+        coverage_cache=request.app.coverage_cache,
     )
 
 

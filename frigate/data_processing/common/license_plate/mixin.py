@@ -30,7 +30,7 @@ from frigate.data_processing.common.license_plate.model import LicensePlateModel
 from frigate.embeddings.onnx.lpr_embedding import LPR_EMBEDDING_SIZE
 from frigate.types import TrackedObjectUpdateTypesEnum
 from frigate.util.builtin import EventsPerSecond, InferenceSpeed
-from frigate.util.image import area
+from frigate.util.image import area, convert_yuv_crop
 
 from ...types import DataProcessorMetrics
 
@@ -1339,13 +1339,12 @@ class LicensePlateProcessingMixin:
                 if not car_box:
                     return
 
-                rgb = cv2.cvtColor(frame, cv2.COLOR_YUV2BGR_I420)
+                left, top, right, bottom = car_box
+                car = convert_yuv_crop(frame, car_box)
 
                 # apply motion mask
-                rgb[self.config.cameras[camera].motion.rasterized_mask == 0] = [0, 0, 0]  # type: ignore[attr-defined]
-
-                left, top, right, bottom = car_box
-                car = rgb[top:bottom, left:right]
+                mask = self.config.cameras[camera].motion.rasterized_mask  # type: ignore[attr-defined]
+                car[mask[top:bottom, left:right] == 0] = [0, 0, 0]
 
                 # double the size of the car for better box detection
                 car = cv2.resize(car, (int(2 * car.shape[1]), int(2 * car.shape[0])))
@@ -1445,8 +1444,6 @@ class LicensePlateProcessingMixin:
                     )
                     return
 
-                license_plate_frame = cv2.cvtColor(frame, cv2.COLOR_YUV2BGR_I420)
-
                 # Expand the license_plate_box by 10%
                 box_array = np.array(license_plate_box)
                 expansion = (box_array[2:] - box_array[:2]) * 0.10
@@ -1457,17 +1454,12 @@ class LicensePlateProcessingMixin:
                         license_plate_box[2] + expansion[0],
                         license_plate_box[3] + expansion[1],
                     ]
-                ).clip(
-                    0, [license_plate_frame.shape[1], license_plate_frame.shape[0]] * 2
-                )
+                ).clip(0, [frame.shape[1], frame.shape[0] * 2 // 3] * 2)
 
                 plate_box = tuple(int(x) for x in expanded_box)  # type: ignore[assignment]
 
                 # Crop using the expanded box
-                license_plate_frame = license_plate_frame[
-                    int(expanded_box[1]) : int(expanded_box[3]),
-                    int(expanded_box[0]) : int(expanded_box[2]),
-                ]
+                license_plate_frame = convert_yuv_crop(frame, plate_box)
 
             # double the size of the license plate frame for better OCR
             license_plate_frame = cv2.resize(

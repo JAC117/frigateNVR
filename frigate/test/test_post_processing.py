@@ -127,6 +127,73 @@ class TestMultipartYoloPostProcess(unittest.TestCase):
 
         self.assertEqual(len(detections), 0)
 
+    def test_decodes_every_scale_and_anchor(self):
+        """Each cell is decoded with its own scale's stride and anchor size."""
+        anchors = {
+            8: [(12, 16), (19, 36), (40, 28)],
+            16: [(36, 75), (76, 55), (72, 146)],
+            32: [(142, 110), (192, 243), (459, 401)],
+        }
+
+        for scale, (stride, sizes) in enumerate(anchors.items()):
+            for anchor, (anchor_w, anchor_h) in enumerate(sizes):
+                with self.subTest(stride=stride, anchor=anchor):
+                    outputs = [
+                        np.zeros((1, 255, HEIGHT // s, WIDTH // s), dtype=np.float32)
+                        for s in anchors
+                    ]
+                    # x and y differ so that swapping them is caught
+                    cell_x, cell_y = 320 // stride, 256 // stride
+                    channels = outputs[scale][0, anchor * 85 : (anchor + 1) * 85]
+                    # centered on the cell, and exactly the size of the anchor
+                    channels[0:4, cell_y, cell_x] = 0.5
+                    channels[4, cell_y, cell_x] = 0.9
+                    channels[5 + 17, cell_y, cell_x] = 0.8
+                    channels[5 + 3, cell_y, cell_x] = 0.3
+
+                    detections = kept(post_process_yolo(outputs, WIDTH, HEIGHT))
+
+                    cx, cy = (cell_x + 0.5) * stride, (cell_y + 0.5) * stride
+                    box = [
+                        max(0, cy - anchor_h / 2) / HEIGHT,
+                        max(0, cx - anchor_w / 2) / WIDTH,
+                        min(HEIGHT, cy + anchor_h / 2) / HEIGHT,
+                        min(WIDTH, cx + anchor_w / 2) / WIDTH,
+                    ]
+                    self.assertEqual(len(detections), 1)
+                    np.testing.assert_allclose(
+                        detections[0], [17, 0.72, *box], atol=1e-5
+                    )
+
+    def test_score_is_objectness_times_class_score(self):
+        outputs = self._multipart_output()
+        # each is above the threshold alone, but 0.6 * 0.6 is not
+        outputs[2][0, 4, :, :] *= 0.6 / 0.95
+        outputs[2][0, 5:85, :, :] *= 0.6
+
+        self.assertEqual(len(kept(post_process_yolo(outputs, WIDTH, HEIGHT))), 0)
+
+    def test_keeps_the_20_highest_scores(self):
+        outputs = [
+            np.zeros((1, 255, 80, 80), dtype=np.float32),
+            np.zeros((1, 255, 40, 40), dtype=np.float32),
+            np.zeros((1, 255, 20, 20), dtype=np.float32),
+        ]
+        scores = np.linspace(0.5, 0.95, 30)
+
+        # small boxes 5 cells apart, so none of them overlap
+        for i, score in enumerate(scores):
+            cell_y, cell_x = 5 * (i // 10) + 5, 5 * (i % 10) + 5
+            outputs[0][0, 0:4, cell_y, cell_x] = 0.5
+            outputs[0][0, 4, cell_y, cell_x] = score
+            outputs[0][0, 5, cell_y, cell_x] = 1.0
+
+        detections = kept(post_process_yolo(outputs, WIDTH, HEIGHT))
+
+        np.testing.assert_allclose(
+            detections[:, 1], sorted(scores, reverse=True)[:20], atol=1e-5
+        )
+
 
 class TestYoloxPostProcess(unittest.TestCase):
     def test_keeps_separated_objects_far_from_origin(self):

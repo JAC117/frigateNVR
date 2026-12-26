@@ -22,6 +22,8 @@ from frigate.review.types import SeverityEnum
 from frigate.util.builtin import sanitize_float
 from frigate.util.image import (
     area,
+    calculate_snapshot_region,
+    convert_yuv_crop,
     get_snapshot_bytes,
     is_better_thumbnail,
 )
@@ -479,17 +481,28 @@ class TrackedObject:
         if self.thumbnail_data is None:
             return None, None
 
+        frame_time = self.thumbnail_data["frame_time"]
+
         try:
-            frame_time = self.thumbnail_data["frame_time"]
-            best_frame = cv2.cvtColor(
-                self.frame_cache[frame_time]["frame"],
-                cv2.COLOR_YUV2BGR_I420,
-            )
+            yuv_frame = self.frame_cache[frame_time]["frame"]
         except KeyError:
             logger.warning(
                 f"Unable to create snapshot because frame {frame_time} is not in the cache"
             )
             return None, None
+
+        if crop:
+            # only the crop is kept, so leave the rest of the frame blank. it
+            # still has its full size since that affects how boxes are drawn
+            best_frame = np.empty(
+                (yuv_frame.shape[0] * 2 // 3, yuv_frame.shape[1], 3), np.uint8
+            )
+            x1, y1, x2, y2 = calculate_snapshot_region(
+                best_frame.shape, self.thumbnail_data["box"]
+            )
+            best_frame[y1:y2, x1:x2] = convert_yuv_crop(yuv_frame, (x1, y1, x2, y2))
+        else:
+            best_frame = cv2.cvtColor(yuv_frame, cv2.COLOR_YUV2BGR_I420)
 
         return get_snapshot_bytes(
             best_frame,
@@ -510,19 +523,38 @@ class TrackedObject:
             estimated_speed=self.thumbnail_data["current_estimated_speed"],
         )
 
-    def write_snapshot_to_disk(self) -> None:
+    def pin_thumbnail_frame(self) -> None:
+        """Keep the thumbnail's frame available once the camera stops caching it.
+
+        The camera drops frames from its cache when they are no longer needed by
+        an object it tracks, which can happen before the images of an ended
+        object are written.
+        """
+        if self.thumbnail_data is None:
+            return
+
+        frame_time = self.thumbnail_data["frame_time"]
+
+        if frame_time in self.frame_cache:
+            self.frame_cache = {frame_time: self.frame_cache[frame_time]}
+
+    def write_snapshot_to_disk(self) -> bool:
+        """Write the clean snapshot, returning False if there is no image for it."""
         webp_bytes = self.get_clean_webp()
         if webp_bytes is None:
             logger.warning(f"Unable to save snapshot for {self.obj_data['id']}.")
-        else:
-            with open(
-                os.path.join(
-                    CLIPS_DIR,
-                    f"{self.camera_config.name}-{self.obj_data['id']}-clean.webp",
-                ),
-                "wb",
-            ) as p:
-                p.write(webp_bytes)
+            return False
+
+        with open(
+            os.path.join(
+                CLIPS_DIR,
+                f"{self.camera_config.name}-{self.obj_data['id']}-clean.webp",
+            ),
+            "wb",
+        ) as p:
+            p.write(webp_bytes)
+
+        return True
 
     def write_thumbnail_to_disk(self) -> None:
         if not self.camera_config.name:

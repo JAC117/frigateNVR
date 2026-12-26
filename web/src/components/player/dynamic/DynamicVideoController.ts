@@ -113,6 +113,33 @@ export class DynamicVideoController {
     }
   }
 
+  /** Whether playback can move to a timestamp without loading anything. */
+  isLoaded(time: number): boolean {
+    if (time < this.timeRange.after || time > this.timeRange.before) {
+      return false;
+    }
+
+    const seekSeconds = calculateSeekPosition(
+      time,
+      this.recordings,
+      this.inpointOffset,
+    );
+
+    if (seekSeconds === undefined) {
+      return false;
+    }
+
+    const { buffered } = this.playerController;
+
+    for (let i = 0; i < buffered.length; i++) {
+      if (seekSeconds >= buffered.start(i) && seekSeconds < buffered.end(i)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   waitAndPlay() {
     return new Promise((resolve) => {
       let fallback: NodeJS.Timeout | undefined;

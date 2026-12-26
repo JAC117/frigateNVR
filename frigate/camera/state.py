@@ -25,6 +25,7 @@ from frigate.util.image import (
     is_better_thumbnail,
     is_label_printable,
     write_image,
+    yuv_resize,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,7 +86,49 @@ class CameraState:
             # A plate is a smaller fraction of a vehicle box; use ~20x multiplier
             self.lpr_min_obj_area = self.camera_config.lpr.min_area * 20
 
-    def get_current_frame(self, draw_options: dict[str, Any] = {}) -> np.ndarray:
+    def _get_resized_frame(self, height: int) -> np.ndarray | None:
+        """Get the current frame in BGR, or None if it is no larger than height.
+
+        Resizing before converting the color is far cheaper for a large frame.
+        """
+        with self.current_frame_lock:
+            frame_height = self._current_frame.shape[0] * 2 // 3
+            frame_width = self._current_frame.shape[1]
+            width = int(height * frame_width / frame_height)
+
+            if height >= frame_height or height < 1 or width < 1:
+                return None
+
+            resized_frame = yuv_resize(
+                self._current_frame,
+                (0, 0, frame_width, frame_height),
+                # a chroma pixel covers 2x2 pixels
+                (width + 1) // 2 * 2,
+                (height + 1) // 2 * 2,
+                cv2.INTER_AREA,
+            )
+
+        return cv2.cvtColor(resized_frame, cv2.COLOR_YUV2BGR_I420)[:height, :width]
+
+    def get_current_frame(
+        self, draw_options: dict[str, Any] = {}, height: int | None = None
+    ) -> np.ndarray:
+        """Get a copy of the current frame in BGR.
+
+        Args:
+            draw_options: What to draw on the frame
+            height: Height that the caller resizes the frame to. The frame is
+                already returned that size if nothing is drawn on it
+
+        Returns:
+            The frame
+        """
+        if height is not None and not any(draw_options.values()):
+            resized_frame = self._get_resized_frame(height)
+
+            if resized_frame is not None:
+                return resized_frame
+
         with self.current_frame_lock:
             frame_copy = np.copy(self._current_frame)
             frame_time = self.current_frame_time

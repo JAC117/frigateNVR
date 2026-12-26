@@ -438,6 +438,13 @@ def draw_snapshot_overlay_boxes(
         )
 
 
+def calculate_snapshot_region(
+    frame_shape: tuple[int, ...], box: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    """Get the region around an object's box that a cropped snapshot shows."""
+    return calculate_region(frame_shape, *box, 300, multiplier=1.1)
+
+
 def get_snapshot_bytes(
     frame: np.ndarray,
     frame_time: float,
@@ -458,7 +465,11 @@ def get_snapshot_bytes(
     timestamp_style: Any | None = None,
     estimated_speed: float = 0,
 ) -> tuple[bytes | None, float]:
-    best_frame = frame.copy()
+    """Draw on, crop, resize, and encode a snapshot.
+
+    The frame is drawn on, so callers have to pass one of their own.
+    """
+    best_frame = frame
     crop_box = box
 
     if crop_box is None and overlay_boxes and len(overlay_boxes) == 1:
@@ -480,15 +491,7 @@ def get_snapshot_bytes(
         draw_snapshot_overlay_boxes(best_frame, overlay_boxes, label, color)
 
     if crop and crop_box:
-        region = calculate_region(
-            best_frame.shape,
-            crop_box[0],
-            crop_box[1],
-            crop_box[2],
-            crop_box[3],
-            300,
-            multiplier=1.1,
-        )
+        region = calculate_snapshot_region(best_frame.shape, crop_box)
         best_frame = best_frame[region[1] : region[3], region[0] : region[2]]
 
     if height:
@@ -610,6 +613,113 @@ def calculate_16_9_crop(frame_shape, xmin, ymin, xmax, ymax, multiplier=1.25):
         y_offset = max(0, (frame_shape[0] - y_size))
 
     return (x_offset, y_offset, x_offset + x_size, y_offset + y_size)
+
+
+def get_yuv_planes(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Get views of the Y, U, and V planes of an I420 frame.
+
+    Each row of the frame holds two rows of a chroma plane, so slicing the frame
+    itself can only crop them in halves.
+    """
+    height = frame.shape[0] * 2 // 3
+    width = frame.shape[1]
+    flat = frame.reshape(-1)
+    y_size = height * width
+    uv_size = y_size // 4
+    uv_shape = (height // 2, width // 2)
+
+    return (
+        flat[:y_size].reshape(height, width),
+        flat[y_size : y_size + uv_size].reshape(uv_shape),
+        flat[y_size + uv_size : y_size + 2 * uv_size].reshape(uv_shape),
+    )
+
+
+def convert_yuv_crop(
+    frame: np.ndarray,
+    crop: tuple[int, int, int, int],
+    code: int = cv2.COLOR_YUV2BGR_I420,
+) -> np.ndarray:
+    """Convert only a crop of an I420 frame to BGR or RGB.
+
+    The pixels are the same as when cropping the converted frame, but the cost
+    depends on the size of the crop instead of the frame.
+
+    Args:
+        frame: The I420 frame
+        crop: The crop as x1, y1, x2, y2, which can extend past the bottom right
+            of the frame like a slice
+        code: The OpenCV conversion to use
+
+    Returns:
+        The converted crop
+    """
+    y_plane, u_plane, v_plane = get_yuv_planes(frame)
+    height, width = y_plane.shape
+    x1, y1, x2, y2 = crop
+    x2, y2 = min(x2, width), min(y2, height)
+
+    if x2 <= x1 or y2 <= y1:
+        return np.empty((max(0, y2 - y1), max(0, x2 - x1), 3), np.uint8)
+
+    # a chroma pixel covers 2x2 pixels, so convert whole ones and trim the rest
+    left, top = x1 // 2 * 2, y1 // 2 * 2
+    right, bottom = (x2 + 1) // 2 * 2, (y2 + 1) // 2 * 2
+    chroma = (slice(top // 2, bottom // 2), slice(left // 2, right // 2))
+
+    yuv_crop = np.concatenate(
+        (
+            y_plane[top:bottom, left:right].ravel(),
+            u_plane[chroma].ravel(),
+            v_plane[chroma].ravel(),
+        )
+    ).reshape((bottom - top) * 3 // 2, right - left)
+
+    return cv2.cvtColor(yuv_crop, code)[y1 - top : y2 - top, x1 - left : x2 - left]
+
+
+def yuv_resize(
+    frame: np.ndarray,
+    crop: tuple[int, int, int, int],
+    width: int,
+    height: int,
+    interpolation: int,
+) -> np.ndarray:
+    """Crop and resize an I420 frame, giving another I420 frame.
+
+    Converting the result is far cheaper than converting a large frame before
+    resizing it.
+
+    Args:
+        frame: The I420 frame
+        crop: The part of the frame to resize as x1, y1, x2, y2
+        width: Width of the result, which has to be even
+        height: Height of the result, which has to be even
+        interpolation: The OpenCV interpolation method
+
+    Returns:
+        The resized I420 frame
+    """
+    x1, y1, x2, y2 = crop
+    resized = np.empty((height * 3 // 2, width), np.uint8)
+    y_plane, *uv_planes = zip(get_yuv_planes(frame), get_yuv_planes(resized))
+
+    cv2.resize(
+        y_plane[0][y1:y2, x1:x2],
+        dsize=(width, height),
+        dst=y_plane[1],
+        interpolation=interpolation,
+    )
+
+    for source, destination in uv_planes:
+        cv2.resize(
+            source[y1 // 2 : y2 // 2, x1 // 2 : x2 // 2],
+            dsize=(width // 2, height // 2),
+            dst=destination,
+            interpolation=interpolation,
+        )
+
+    return resized
 
 
 def get_yuv_crop(frame_shape, crop):
@@ -1368,23 +1478,7 @@ def get_histogram(
     if x_max - x_min < 2 or y_max - y_min < 2:
         return np.zeros(512, np.float32)
 
-    flat = image.reshape(-1)
-    y_size = height * width
-    uv_size = y_size // 4
-    y_plane = flat[:y_size].reshape(height, width)
-    u_plane = flat[y_size : y_size + uv_size].reshape(height // 2, width // 2)
-    v_plane = flat[y_size + uv_size : y_size + 2 * uv_size].reshape(
-        height // 2, width // 2
-    )
-
-    crop = np.concatenate(
-        (
-            y_plane[y_min:y_max, x_min:x_max].ravel(),
-            u_plane[y_min // 2 : y_max // 2, x_min // 2 : x_max // 2].ravel(),
-            v_plane[y_min // 2 : y_max // 2, x_min // 2 : x_max // 2].ravel(),
-        )
-    ).reshape((y_max - y_min) * 3 // 2, x_max - x_min)
-    image_bgr = cv2.cvtColor(crop, cv2.COLOR_YUV2BGR_I420)
+    image_bgr = convert_yuv_crop(image, (x_min, y_min, x_max, y_max))
 
     hist = cv2.calcHist(
         [image_bgr], [0, 1, 2], None, [8, 8, 8], [0, 256, 0, 256, 0, 256]
@@ -1396,11 +1490,11 @@ def create_thumbnail(
     yuv_frame: np.ndarray, box: tuple[int, int, int, int], height=500
 ) -> bytes | None:
     """Return jpg thumbnail of a region of the frame."""
-    frame = cv2.cvtColor(yuv_frame, cv2.COLOR_YUV2BGR_I420)
+    frame_shape = (yuv_frame.shape[0] * 2 // 3, yuv_frame.shape[1])
     region = calculate_region(
-        frame.shape, box[0], box[1], box[2], box[3], height, multiplier=1.4
+        frame_shape, box[0], box[1], box[2], box[3], height, multiplier=1.4
     )
-    frame = frame[region[1] : region[3], region[0] : region[2]]
+    frame = convert_yuv_crop(yuv_frame, region)
     width = int(height * frame.shape[1] / frame.shape[0])
     frame = cv2.resize(frame, dsize=(width, height), interpolation=cv2.INTER_AREA)
     ret, jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 100])

@@ -1,6 +1,9 @@
 """Merge main and sub stream recording rows into a unified coverage timeline."""
 
 import logging
+import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -115,6 +118,66 @@ def resolve_coverage(
         intervals.append(CoverageInterval(start, end, main_row, sub_row))
 
     return intervals
+
+
+class CoverageCache:
+    """Keeps the coverage of ranges that are being played for a few seconds.
+
+    Starting playback requests the coverage of a range, then its playlists,
+    init segment, and first media segments, which each need the same coverage
+    to build their nginx-vod mapping. Resolving it takes most of that time.
+
+    This knows nothing about users, so check that one can access the camera
+    before resolving its coverage.
+    """
+
+    # long enough to start playback on a slow connection, short enough that
+    # new and expired recordings are noticed
+    MAX_AGE_S = 10
+    # each can hold an hour of recordings of both streams
+    MAX_RANGES = 8
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._ranges: OrderedDict[
+            tuple[str, float, float], tuple[float, list[CoverageInterval]]
+        ] = OrderedDict()
+
+    def resolve(
+        self, camera: str, after: float, before: float
+    ) -> list[CoverageInterval]:
+        """Resolve coverage like resolve_coverage, reusing a recent result."""
+        key = (camera, after, before)
+        now = time.monotonic()
+
+        with self._lock:
+            # oldest first, so stop at the first one that is still fresh
+            while self._ranges:
+                resolved_at, _ = next(iter(self._ranges.values()))
+                if now - resolved_at < self.MAX_AGE_S:
+                    break
+                self._ranges.popitem(last=False)
+
+            if key in self._ranges:
+                return self._ranges[key][1]
+
+        intervals = resolve_coverage(camera, after, before)
+
+        # a range without recordings is cheap to resolve, and may be about to
+        # get its first one
+        if intervals:
+            with self._lock:
+                self._ranges[key] = (now, intervals)
+                self._ranges.move_to_end(key)
+                while len(self._ranges) > self.MAX_RANGES:
+                    self._ranges.popitem(last=False)
+
+        return intervals
+
+    def clear(self) -> None:
+        """Forget every range, since recordings were deleted."""
+        with self._lock:
+            self._ranges.clear()
 
 
 def known_video_codecs(intervals: list[CoverageInterval]) -> set[str]:

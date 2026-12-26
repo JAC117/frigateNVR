@@ -3,7 +3,7 @@
 import unittest
 
 from frigate.comms.ws import _check_ws_authorization
-from frigate.const import INSERT_MANY_RECORDINGS, UPDATE_CAMERA_ACTIVITY
+from frigate.const import INSERT_MANY_RECORDINGS, UPDATE_AUDIO_ACTIVITY
 
 
 class TestCheckWsAuthorization(unittest.TestCase):
@@ -33,7 +33,7 @@ class TestCheckWsAuthorization(unittest.TestCase):
     def test_ipc_topic_blocked_for_viewer(self):
         self.assertFalse(
             _check_ws_authorization(
-                UPDATE_CAMERA_ACTIVITY, "viewer", self.DEFAULT_SEPARATOR
+                UPDATE_AUDIO_ACTIVITY, "viewer", self.DEFAULT_SEPARATOR
             )
         )
 
@@ -295,7 +295,7 @@ class TestCheckWsAuthorization(unittest.TestCase):
         # IPC topics are blocked unconditionally, even with camera access
         self.assertFalse(
             _check_ws_authorization(
-                UPDATE_CAMERA_ACTIVITY,
+                UPDATE_AUDIO_ACTIVITY,
                 "viewer",
                 self.DEFAULT_SEPARATOR,
                 self.ROLES_CONFIG,

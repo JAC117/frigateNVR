@@ -46,11 +46,6 @@ import { useUserPersistence } from "@/hooks/use-user-persistence";
 // a longer buffer cheap and it rides out connection variance better
 const SUB_STREAM_BUFFER_LENGTH_S = 30;
 
-// seeks rebuild the source starting at the seek target so the vod
-// bootstrap segment ladder applies to every seek; quantizing keeps
-// seek URLs repeatable for nginx's mapping/response caches
-const SOURCE_START_GRID_S = 10;
-
 // seeks beyond this bridge the source load with the preview player (the
 // held video frame is pre-seek content); continuations (quality switch,
 // natural chunk advance) keep the held frame
@@ -225,19 +220,57 @@ export default function DynamicVideoPlayer({
   // from the chunk start. Follows explicit seeks (startTimestamp),
   // cleared when a chunk change leaves the seek target behind
   const [sourceAfter, setSourceAfter] = useState<number | undefined>(undefined);
+  const [sourceTarget, setSourceTarget] = useState<{
+    startTimestamp?: number;
+    after?: number;
+    before?: number;
+    quality?: PlaybackQuality;
+  }>({});
+
+  // the range the controller's playback model was last built for; while
+  // a chunk change awaits its coverage, the outgoing source reports
+  // times that would map through the stale model
+  const modelTimeRangeRef = useRef<TimeRange | undefined>(undefined);
 
   // adjusted during render: an effect lands one commit late, briefly
   // painting the stale video frame between drag preview and load bridge
-  const nextSourceAfter =
-    startTimestamp !== undefined &&
-    startTimestamp > timeRange.after &&
-    startTimestamp < timeRange.before
-      ? Math.max(
-          timeRange.after,
-          Math.floor(startTimestamp / SOURCE_START_GRID_S) *
-            SOURCE_START_GRID_S,
-        )
-      : undefined;
+  let nextSourceAfter = sourceAfter;
+
+  // a pinned quality replaces the source even though its position is loaded
+  const samePlaylist =
+    timeRange.after === sourceTarget.after &&
+    timeRange.before === sourceTarget.before &&
+    quality === sourceTarget.quality;
+
+  if (startTimestamp !== sourceTarget.startTimestamp || !samePlaylist) {
+    setSourceTarget({
+      startTimestamp,
+      after: timeRange.after,
+      before: timeRange.before,
+      quality,
+    });
+
+    // the current source can only take the seek if it is still the one that
+    // the controller knows, rather than one that is about to be replaced
+    const canSeekSource =
+      samePlaylist &&
+      startTimestamp !== undefined &&
+      modelTimeRangeRef.current?.after === (sourceAfter ?? timeRange.after) &&
+      modelTimeRangeRef.current?.before === timeRange.before &&
+      controller?.isLoaded(startTimestamp);
+
+    // otherwise start a source at the target. A segment can only be shown
+    // once all of it is loaded, and the vod bootstrap ladder keeps just the
+    // first ones of a playlist short
+    if (!canSeekSource) {
+      nextSourceAfter =
+        startTimestamp !== undefined &&
+        startTimestamp > timeRange.after &&
+        startTimestamp < timeRange.before
+          ? Math.max(timeRange.after, Math.floor(startTimestamp))
+          : undefined;
+    }
+  }
 
   if (nextSourceAfter !== sourceAfter) {
     setSourceAfter(nextSourceAfter);
@@ -317,11 +350,6 @@ export default function DynamicVideoPlayer({
     // onPlaying pauses it. The release seek starts playback
     controller.seekToTimestamp(anchor, !isScrubbing);
   }, [controller, sourceTimeRange, isScrubbing]);
-
-  // the range the controller's playback model was last built for; while
-  // a chunk change awaits its coverage, the outgoing source reports
-  // times that would map through the stale model
-  const modelTimeRangeRef = useRef<TimeRange | undefined>(undefined);
 
   const onTimeUpdate = useCallback(
     (time: number) => {

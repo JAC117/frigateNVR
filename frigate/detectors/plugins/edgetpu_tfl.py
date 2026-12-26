@@ -7,7 +7,7 @@ from pydantic import ConfigDict, Field
 from frigate.detectors.detection_api import DetectionApi
 from frigate.detectors.detector_config import BaseDetectorConfig
 
-from ..detector_utils import TFLiteDetectionModel
+from ..detector_utils import TFLiteDetectionModel, raise_ssd_score_threshold
 
 try:
     from tflite_runtime.interpreter import Interpreter, load_delegate
@@ -55,8 +55,14 @@ class EdgeTpuTfl(DetectionApi):
             logger.info(f"Attempting to load TPU as {device_type}")
             edge_tpu_delegate = load_delegate("libedgetpu.so.1.0", device_config)
             logger.info("TPU found")
+            # stay below the score that detections are filtered by, so rounding
+            # can't drop one that would be kept
+            model_content = raise_ssd_score_threshold(
+                detector_config.model.path, TFLiteDetectionModel.min_score - 0.01
+            )
             interpreter = Interpreter(
-                model_path=detector_config.model.path,
+                model_path=None if model_content else detector_config.model.path,
+                model_content=model_content,
                 experimental_delegates=[edge_tpu_delegate],
             )
         except ValueError:

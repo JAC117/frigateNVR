@@ -71,7 +71,8 @@ class CameraActivityManager:
         """Rebuild zone label tracking after a runtime zones/objects change."""
         new_zone_labels: dict[str, set[str]] = {}
 
-        for camera_config in self.config.cameras.values():
+        # copied since another thread can add or remove a camera meanwhile
+        for camera_config in list(self.config.cameras.values()):
             if not camera_config.enabled_in_config or camera_config.name is None:
                 continue
 
@@ -95,28 +96,65 @@ class CameraActivityManager:
 
         self.all_zone_labels = new_zone_labels
 
-    def update_activity(self, new_activity: dict[str, dict[str, Any]]) -> None:
-        updated_topics = self.config_subscriber.check_for_updates()
+    def update_activity(self, camera: str, activity: dict[str, Any]) -> None:
+        """Update the activity of a camera and publish the counts that changed.
 
-        if "zones" in updated_topics or "objects" in updated_topics:
+        This runs on the thread that processes tracked objects, for every frame.
+        """
+        camera_config = self.config.cameras.get(camera)
+        if camera_config is None:
+            return
+
+        updated_topics = self.config_subscriber.check_for_updates()
+        labels_changed = "zones" in updated_topics or "objects" in updated_topics
+
+        if labels_changed:
             self.__rebuild_zone_labels()
 
-        all_objects: list[dict[str, Any]] = []
+        # handle cameras that were added dynamically
+        if camera not in self.camera_all_object_counts:
+            self.__init_camera(camera_config)
 
-        for camera in new_activity.keys():
-            camera_config = self.config.cameras.get(camera)
-            if camera_config is None:
-                continue
+        last_objects = self.last_camera_activity.get(camera, {}).get("objects")
+        new_objects = activity.get("objects", [])
+        self.last_camera_activity[camera] = activity
 
-            # handle cameras that were added dynamically
-            if camera not in self.camera_all_object_counts:
-                self.__init_camera(camera_config)
+        if labels_changed:
+            # labels that were just added need a first count on every camera
+            for name, last_activity in self.last_camera_activity.items():
+                self.compare_camera_activity(name, last_activity.get("objects", []))
+        elif last_objects is None or self.__counted_fields(
+            last_objects
+        ) != self.__counted_fields(new_objects):
+            self.compare_camera_activity(camera, new_objects)
+        else:
+            return
 
-            new_objects = new_activity[camera].get("objects", [])
-            all_objects.extend(new_objects)
+        self.compare_zone_activity()
 
-            if self.last_camera_activity.get(camera, {}).get("objects") != new_objects:
-                self.compare_camera_activity(camera, new_objects)
+    def remove_camera(self, camera: str) -> None:
+        """Drop the activity of a deleted camera, which can share zones with others."""
+        if self.last_camera_activity.pop(camera, None):
+            self.compare_zone_activity()
+
+    @staticmethod
+    def __counted_fields(objects: list[dict[str, Any]]) -> list[tuple]:
+        """Get the fields that counts depend on.
+
+        The others, such as the score, change on nearly every frame.
+        """
+        return [
+            (obj["label"], obj["stationary"], obj["current_zones"]) for obj in objects
+        ]
+
+    def compare_zone_activity(self) -> None:
+        """Publish the zone counts that changed, over the objects of all cameras."""
+        all_objects = [
+            obj
+            for camera, activity in self.last_camera_activity.items()
+            if camera in self.config.cameras
+            for obj in activity.get("objects", [])
+        ]
 
         # run through every zone, getting a count of objects in that zone right now
         for zone, labels in self.all_zone_labels.items():
@@ -158,8 +196,6 @@ class CameraActivityManager:
                 self.publish(
                     f"{zone}/all/active", sum(list(active_zone_objects.values()))
                 )
-
-        self.last_camera_activity = new_activity
 
     def compare_camera_activity(
         self, camera: str, new_activity: list[dict[str, Any]]

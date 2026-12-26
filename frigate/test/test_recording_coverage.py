@@ -4,6 +4,7 @@ import asyncio
 import json
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from peewee import SqliteDatabase
 
@@ -12,6 +13,7 @@ from frigate.const import MAX_SEGMENT_DURATION
 from frigate.models import Recordings
 from frigate.util.media import parse_playback_index
 from frigate.util.recording_coverage import (
+    CoverageCache,
     _rows_query,
     coverage_spans,
     null_audio_glitches,
@@ -513,54 +515,123 @@ class TestVodAudioCutShort(CoverageDbTestCase):
         assert timeline[0]["duration"] > 0
 
 
+def _packet(
+    codec_type: str, index: int, pts: str, duration: str | None, flags: str
+) -> dict:
+    packet = {
+        "codec_type": codec_type,
+        "stream_index": index,
+        "pts_time": pts,
+        "flags": flags,
+    }
+
+    # ffprobe leaves a field out when it has no value
+    if duration is not None:
+        packet["duration_time"] = duration
+
+    return packet
+
+
 class TestParsePlaybackIndex(unittest.TestCase):
     def test_splits_video_keyframes_from_audio_duration(self):
-        output = "\n".join(
+        keyframes, audio_duration = parse_playback_index(
             [
-                "video,0,0.000000,0.040000,K__",
-                "audio,1,0.000000,0.064000,K__",
-                "video,0,0.040000,0.040000,___",
-                "audio,1,0.064000,0.064000,K__",
-                "video,0,1.000000,0.040000,K__",
-                "audio,1,0.128000,N/A,K__",
+                _packet("video", 0, "0.000000", "0.040000", "K__"),
+                _packet("audio", 1, "0.000000", "0.064000", "K__"),
+                _packet("video", 0, "0.040000", "0.040000", "___"),
+                _packet("audio", 1, "0.064000", "0.064000", "K__"),
+                _packet("video", 0, "1.000000", "0.040000", "K__"),
+                _packet("audio", 1, "0.128000", None, "K__"),
             ]
         )
-        keyframes, audio_duration = parse_playback_index(output)
         assert keyframes == [0, 1000]
         assert audio_duration == 0.128
 
     def test_no_audio_packets_reports_zero(self):
         keyframes, audio_duration = parse_playback_index(
-            "video,0,0.000000,0.040000,K__"
+            [_packet("video", 0, "0.000000", "0.040000", "K__")]
         )
         assert keyframes == [0]
         assert audio_duration == 0.0
 
     def test_only_first_video_and_audio_streams_count(self):
-        output = "\n".join(
+        keyframes, audio_duration = parse_playback_index(
             [
-                "video,1,0.000000,0.100000,K__",
-                "video,0,0.000000,0.040000,K__",
-                "audio,3,0.000000,0.064000,K__",
-                "audio,2,0.000000,0.064000,K__",
-                "video,1,2.500000,0.100000,K__",
-                "video,0,1.000000,0.040000,K__",
-                "audio,3,0.064000,0.064000,K__",
+                _packet("video", 1, "0.000000", "0.100000", "K__"),
+                _packet("video", 0, "0.000000", "0.040000", "K__"),
+                _packet("audio", 3, "0.000000", "0.064000", "K__"),
+                _packet("audio", 2, "0.000000", "0.064000", "K__"),
+                _packet("video", 1, "2.500000", "0.100000", "K__"),
+                _packet("video", 0, "1.000000", "0.040000", "K__"),
+                _packet("audio", 3, "0.064000", "0.064000", "K__"),
             ]
         )
-        keyframes, audio_duration = parse_playback_index(output)
         assert keyframes == [0, 1000]
         assert audio_duration == 0.064
 
     def test_packet_with_side_data_counts(self):
-        # ffprobe appends a field for a packet's side data, such as the
-        # skip samples on a lone AAC packet left after audio stops
-        output = "\n".join(
-            [
-                "video,0,0.000000,0.040000,K__",
-                "audio,1,-17.023937,0.064000,K__,",
-            ]
+        # ffprobe adds a list for a packet's side data, such as the skip
+        # samples on a lone AAC packet left after audio stops
+        packet = _packet("audio", 1, "-17.023937", "0.064000", "K__")
+        packet["side_data_list"] = [{}]
+        keyframes, audio_duration = parse_playback_index(
+            [_packet("video", 0, "0.000000", "0.040000", "K__"), packet]
         )
-        keyframes, audio_duration = parse_playback_index(output)
         assert keyframes == [0]
         assert audio_duration == 0.064
+
+
+class TestCoverageCache(CoverageDbTestCase):
+    def setUp(self):
+        super().setUp()
+        self.cache = CoverageCache()
+        self.now = 100.0
+        clock = patch(
+            "frigate.util.recording_coverage.time.monotonic", lambda: self.now
+        )
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def _rows(self, after=1000, before=1100, camera="front_door"):
+        intervals = self.cache.resolve(camera, after, before)
+        return [interval.main.path for interval in intervals]
+
+    def test_new_recordings_are_noticed_after_a_while(self):
+        self._insert("a", 1000, 1010, "main")
+        self.assertEqual(self._rows(), ["/tmp/a.mp4"])
+        self._insert("b", 1010, 1020, "main")
+
+        self.now += CoverageCache.MAX_AGE_S - 1
+        self.assertEqual(self._rows(), ["/tmp/a.mp4"])
+
+        # using it doesn't keep it fresh
+        self.now += 1
+        self.assertEqual(self._rows(), ["/tmp/a.mp4", "/tmp/b.mp4"])
+
+    def test_first_recording_is_noticed_immediately(self):
+        self.assertEqual(self._rows(), [])
+        self._insert("a", 1000, 1010, "main")
+        self.assertEqual(self._rows(), ["/tmp/a.mp4"])
+
+    def test_cameras_and_ranges_are_kept_apart(self):
+        self._insert("a", 1000, 1010, "main")
+        self._insert("b", 1010, 1020, "main")
+        self._insert("c", 1000, 1010, "main", camera="back_door")
+
+        for _ in range(2):
+            self.assertEqual(self._rows(), ["/tmp/a.mp4", "/tmp/b.mp4"])
+            self.assertEqual(self._rows(before=1010), ["/tmp/a.mp4"])
+            self.assertEqual(self._rows(camera="back_door"), ["/tmp/c.mp4"])
+
+    def test_only_recent_ranges_are_held(self):
+        self._insert("a", 1000, 1010, "main")
+
+        for i in range(CoverageCache.MAX_RANGES + 5):
+            self.now += 0.1
+            self._rows(before=1100 + i)
+
+        self.assertEqual(len(self.cache._ranges), CoverageCache.MAX_RANGES)
+
+        self.now += CoverageCache.MAX_AGE_S
+        self._rows()
+        self.assertEqual(len(self.cache._ranges), 1)

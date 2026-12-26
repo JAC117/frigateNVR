@@ -16,6 +16,7 @@ from frigate.const import MAX_SEGMENT_DURATION
 from frigate.models import Event, Recordings
 from frigate.plus import PlusRateLimitError
 from frigate.test.http_api.base_http_test import AuthTestClient, BaseTestHttp
+from frigate.util.recording_coverage import resolve_coverage
 
 
 @dataclass(frozen=True)
@@ -989,6 +990,69 @@ class TestHttpMedia(BaseTestHttp):
                 assert response.status_code == 200, url
                 assert response.json()["cache"] is False, url
 
+    def test_starting_playback_resolves_the_range_once(self):
+        """The coverage and every request nginx-vod makes for a playlist and
+        its segments need the same recordings."""
+        with (
+            AuthTestClient(self.app) as client,
+            patch(
+                "frigate.util.recording_coverage.resolve_coverage",
+                wraps=resolve_coverage,
+            ) as resolve,
+        ):
+            self._insert_recording("main_1", 1000, 1010, "main")
+            self._insert_recording("main_2", 1010, 1020, "main")
+
+            coverage = client.get(
+                "/front_door/recordings/coverage",
+                params={"after": 1000, "before": 1020, "timelines": True},
+            ).json()
+            mappings = [
+                client.get(url).json()
+                for url in (
+                    "/vod/front_door/start/1000/end/1020",
+                    "/vod/front_door/start/1000/end/1020",
+                    "/vod/front_door/main/start/1000/end/1020",
+                )
+            ]
+
+            resolve.assert_called_once_with("front_door", 1000, 1020)
+            durations = [i["duration"] for i in coverage["timelines"]["auto"]]
+            assert durations == [10000, 10000]
+            for mapping in mappings:
+                assert mapping["durations"] == durations
+
+            client.get("/vod/front_door/start/1000/end/1015")
+            assert resolve.call_count == 2
+
+    def test_reused_coverage_still_checks_camera_access(self):
+        """A range that one user plays must stay closed to others."""
+        self.app.frigate_config.auth.roles["back_only"] = ["back_door"]
+        limited = {"remote-user": "guest", "remote-role": "back_only"}
+        urls = (
+            "/vod/front_door/start/1000/end/1020",
+            "/vod/front_door/main/start/1000/end/1020",
+            "/vod/clip/front_door/start/1000/end/1020",
+            "/front_door/recordings/coverage?after=1000&before=1020",
+        )
+
+        with AuthTestClient(self.app) as client:
+            self._insert_recording("main_1", 1000, 1020, "main")
+
+            for url in urls:
+                assert client.get(url).status_code == 200, url
+                assert client.get(url, headers=limited).status_code == 403, url
+
+    def test_deleted_recordings_are_not_played(self):
+        with AuthTestClient(self.app) as client:
+            self._insert_recording("main_1", 1000, 1020, "main")
+            url = "/vod/front_door/start/1000/end/1020"
+            assert client.get(url).status_code == 200
+
+            response = client.delete("/recordings/start/1000/end/1020")
+            assert response.status_code == 200, response.text
+            assert client.get(url).status_code == 404
+
     def test_vod_no_recordings_returns_404(self):
         """No recordings in range preserves the legacy 404 response."""
         with AuthTestClient(self.app) as client:
@@ -1932,6 +1996,7 @@ class TestHttpMedia(BaseTestHttp):
             for case in RANGE_CASES:
                 with self.subTest(case=case.name):
                     Recordings.delete().execute()
+                    self.app.coverage_cache.clear()
                     # a stored keyframe sitting exactly on the expected
                     # clipFrom makes the back-snap a no-op, isolating range
                     # handling from keyframe snapping

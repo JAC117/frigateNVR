@@ -36,6 +36,7 @@ from frigate.track.object_processing import ManualEventState
 from frigate.util.image import (
     SharedMemoryFrameManager,
     calculate_16_9_crop,
+    convert_yuv_crop,
     write_image,
 )
 
@@ -140,8 +141,7 @@ class PendingReviewSegment:
             return
 
         self.frame_active_count = len(objects)
-        color_frame = cv2.cvtColor(frame, cv2.COLOR_YUV2BGR_I420)
-        color_frame = color_frame[region[1] : region[3], region[0] : region[2]]
+        color_frame = convert_yuv_crop(frame, region)
         width = int(THUMB_HEIGHT * color_frame.shape[1] / color_frame.shape[0])
         self._frame = cv2.resize(
             color_frame, dsize=(width, THUMB_HEIGHT), interpolation=cv2.INTER_AREA

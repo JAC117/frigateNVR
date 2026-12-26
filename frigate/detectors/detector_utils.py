@@ -1,9 +1,13 @@
 import logging
 import math
 import os
+import struct
+from pathlib import Path
 
 import cv2
 import numpy as np
+from flatbuffers import flexbuffers, number_types
+from flatbuffers.table import Table
 
 from frigate.detectors.detector_config import ModelConfig, ModelTypeEnum
 from frigate.util.model import xyxy_to_xywh_for_nms
@@ -17,6 +21,93 @@ except ModuleNotFoundError:
 logger = logging.getLogger(__name__)
 
 
+def _get_tables(table: Table, field: int) -> list[Table]:
+    """Get the tables in a flatbuffer table's vector field."""
+    offset = table.Offset(4 + 2 * field)
+
+    if not offset:
+        return []
+
+    start = table.Vector(offset)
+    return [
+        Table(table.Bytes, table.Indirect(start + 4 * i))
+        for i in range(table.VectorLen(offset))
+    ]
+
+
+def _find_ssd_options(content: bytearray) -> slice | None:
+    """Find the options of a TFLite model's TFLite_Detection_PostProcess op.
+
+    The field numbers are from TFLite's schema.fbs, since its generated code is
+    not part of the TFLite runtime.
+    """
+    model = Table(content, struct.unpack_from("<I", content)[0])
+    # custom_code is field 1 of an OperatorCode
+    op_codes = [
+        code.String(code.Pos + offset) if (offset := code.Offset(6)) else b""
+        for code in _get_tables(model, 1)
+    ]
+
+    for subgraph in _get_tables(model, 2):
+        for op in _get_tables(subgraph, 3):
+            # opcode_index is field 0 of an Operator and custom_options field 5
+            index = op.Offset(4)
+            options = op.Offset(14)
+            op_code = op_codes[
+                op.Get(number_types.Uint32Flags, op.Pos + index) if index else 0
+            ]
+
+            if op_code == b"TFLite_Detection_PostProcess" and options:
+                start = op.Vector(options)
+                return slice(start, start + op.VectorLen(options))
+
+    return None
+
+
+def raise_ssd_score_threshold(path: str, threshold: float) -> bytes | None:
+    """Read an SSD model, raising the score threshold of its post processing.
+
+    SSD models end in an op that decodes, sorts, and filters the boxes. It runs
+    on the CPU even with an accelerator, which waits for it. Models are usually
+    exported with a threshold near zero, so it handles nearly every candidate
+    even though low scores are discarded afterwards. It selects boxes from the
+    highest score down, so leaving out the low ones does not change the others.
+
+    Args:
+        path: Path of the TFLite model
+        threshold: Score below which boxes are left out
+
+    Returns:
+        The model's content, or None if there is nothing to raise
+    """
+    try:
+        content = bytearray(Path(path).read_bytes())
+    except OSError:
+        return None
+
+    if content[4:8] != b"TFL3":
+        return None
+
+    # the model works without this, so never keep it from loading
+    try:
+        location = _find_ssd_options(content)
+
+        if location is None:
+            return None
+
+        options = content[location]
+        current = flexbuffers.GetRoot(options).AsMap["nms_score_threshold"]
+
+        if current.AsFloat >= threshold or not current.MutateFloat(threshold):
+            return None
+    except (struct.error, IndexError, KeyError, TypeError, ValueError):
+        logger.debug("Unable to read the post processing options of %s", path)
+        return None
+
+    content[location] = options
+    return bytes(content)
+
+
 class TFLiteDetectionModel:
     """Object detection pre and post processing for a TFLite interpreter.
 
@@ -28,6 +119,7 @@ class TFLiteDetectionModel:
         ModelTypeEnum.ssd,
         ModelTypeEnum.yologeneric,
     ]
+    min_score = 0.4
 
     def __init__(
         self, interpreter: Interpreter, model_config: ModelConfig, detector_key: str
@@ -65,7 +157,6 @@ class TFLiteDetectionModel:
         self.model_width = model_config.width
         self.model_height = model_config.height
 
-        self.min_score = 0.4
         self.max_detections = 20
 
         self.model_requires_int8 = self.tensor_input_details[0]["dtype"] == np.int8

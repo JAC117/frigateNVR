@@ -5,6 +5,8 @@ import datetime
 import json
 import logging
 import threading
+import time
+from collections.abc import Callable
 from multiprocessing.synchronize import Event as MpEvent
 from typing import Any
 
@@ -39,6 +41,7 @@ from frigate.config.camera.updater import (
     CameraConfigUpdateSubscriber,
 )
 from frigate.config.classification import ObjectClassificationType
+from frigate.const import DB_CACHE_SIZE
 from frigate.data_processing.common.license_plate.model import (
     LicensePlateModelRunner,
 )
@@ -83,6 +86,9 @@ from .embeddings import Embeddings
 logger = logging.getLogger(__name__)
 
 MAX_THUMBNAILS = 10
+
+# longest that one kind of queued message can hold up the rest of the loop
+MAX_DRAIN_SECONDS = 0.05
 
 GENAI_UPDATE_TOPICS = frozenset(
     {
@@ -135,7 +141,7 @@ class EmbeddingMaintainer(threading.Thread):
             config.database.path,
             pragmas={
                 "auto_vacuum": "FULL",  # Does not defragment database
-                "cache_size": -512 * 1000,  # 512MB of cache
+                "cache_size": DB_CACHE_SIZE,
                 "synchronous": "NORMAL",  # Safe when using WAL https://www.sqlite.org/pragma.html#pragma_synchronous
             },
             timeout=max(
@@ -344,10 +350,10 @@ class EmbeddingMaintainer(threading.Thread):
             self._check_camera_config_updates()
             self._check_enrichment_config_updates()
             self._process_requests()
-            self._process_updates()
+            self._drain(self._process_updates)
             self._process_recordings_updates()
             self._process_review_updates()
-            self._process_frame_updates()
+            self._drain(self._process_frame_updates)
             self._process_deferred_results()
             self._expire_dedicated_lpr()
             self._process_finalized()
@@ -370,6 +376,21 @@ class EmbeddingMaintainer(threading.Thread):
         self.embeddings_responder.stop()
         self.requestor.stop()
         logger.info("Exiting embeddings maintenance...")
+
+    def _drain(self, process_next: Callable[[], bool]) -> None:
+        """Process queued messages until none are left or time is up.
+
+        Every pass of the loop waits a moment for requests, so with one message
+        per pass a busy install queues them faster than they are processed. The
+        time limit keeps slow messages from holding up requests.
+
+        Args:
+            process_next: Processes one message, returning False if none is queued
+        """
+        deadline = time.monotonic() + MAX_DRAIN_SECONDS
+
+        while process_next() and time.monotonic() < deadline:
+            pass
 
     def _check_enrichment_config_updates(self) -> None:
         """Check for enrichment config updates and delegate to processors."""
@@ -515,13 +536,18 @@ class EmbeddingMaintainer(threading.Thread):
 
         self.embeddings_responder.check_for_request(_handle_request)
 
-    def _process_updates(self) -> None:
-        """Process event updates"""
+    def _process_updates(self) -> bool:
+        """Process the next event update, returning False if none is queued."""
         update = self.event_subscriber.check_for_update()
 
         if update is None:
-            return
+            return False
 
+        self._process_event_update(update)
+        return True
+
+    def _process_event_update(self, update: tuple) -> None:
+        """Run the processors on an updated object."""
         source_type, event_type, camera, frame_name, data, frame_time = update
 
         logger.debug(
@@ -785,13 +811,18 @@ class EmbeddingMaintainer(threading.Thread):
                         },
                     )
 
-    def _process_frame_updates(self) -> None:
-        """Process event updates"""
+    def _process_frame_updates(self) -> bool:
+        """Process the next frame update, returning False if none is queued."""
         (topic, data) = self.detection_subscriber.check_for_update()
 
         if topic is None:
-            return
+            return False
 
+        self._process_frame_update(data)
+        return True
+
+    def _process_frame_update(self, data: tuple) -> None:
+        """Run the processors that work on a camera's frames."""
         camera, frame_name, frame_time, _, motion_boxes, _ = data
 
         if not camera or camera not in self.config.cameras:

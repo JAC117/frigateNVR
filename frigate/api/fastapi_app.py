@@ -48,6 +48,7 @@ from frigate.notices.registry import NoticeRegistry
 from frigate.ptz.onvif import OnvifController
 from frigate.stats.emitter import StatsEmitter
 from frigate.storage import StorageMaintainer
+from frigate.util.recording_coverage import CoverageCache
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +180,7 @@ def create_fastapi_app(
     app.dispatcher = dispatcher
     app.profile_manager = profile_manager
     app.config_holder = config_holder
+    app.coverage_cache = CoverageCache()
 
     if frigate_config.auth.enabled:
         secret = get_jwt_secret()

@@ -117,7 +117,7 @@ export default function ObjectPathPlotter() {
     const img = new Image();
     img.src = selectedEvent
       ? `${apiHost}api/${selectedCamera}/recordings/${selectedEvent.start_time}/snapshot.jpg`
-      : `${apiHost}api/${selectedCamera}/latest.jpg?h=500`;
+      : `${apiHost}api/${selectedCamera}/latest.jpg?height=500`;
     img.onload = () => {
       if (imgRef.current) {
         imgRef.current.src = img.src;

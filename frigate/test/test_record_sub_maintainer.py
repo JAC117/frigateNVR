@@ -2,6 +2,7 @@
 
 import asyncio
 import datetime
+import json
 import os
 import tempfile
 import unittest
@@ -68,18 +69,21 @@ async def _validate_segment(
     mtime injects the cache file's close time; None simulates a missing file.
     """
     start = datetime.datetime.fromtimestamp(t0 + offset, tz=datetime.UTC)
-    probe = AsyncMock(return_value={"has_valid_video": True, "duration": duration})
+    probe = AsyncMock(
+        return_value={
+            "has_valid_video": True,
+            "duration": duration,
+            "keyframes": [0],
+            "audio_duration": 10.0,
+        }
+    )
     getmtime = (
         MagicMock(side_effect=OSError("missing"))
         if mtime is None
         else MagicMock(return_value=mtime)
     )
     with (
-        patch("frigate.record.maintainer.get_video_properties", probe),
-        patch(
-            "frigate.record.maintainer.get_playback_index",
-            AsyncMock(return_value=([0], 10.0)),
-        ),
+        patch("frigate.record.maintainer.probe_segment", probe),
         patch("frigate.record.maintainer.os.path.getmtime", getmtime),
     ):
         return await maintainer.validate_and_move_segment(
@@ -260,15 +264,11 @@ class TestSegmentAudioPresence(unittest.IsolatedAsyncioTestCase):
                         "audio_rate": audio_rate,
                         "audio_codec": audio_codec,
                         "video_codec": video_codec,
+                        "keyframes": [0, 2000],
+                        "audio_duration": 9.5,
                     }
                 )
-                with (
-                    patch("frigate.record.maintainer.get_video_properties", probe),
-                    patch(
-                        "frigate.record.maintainer.get_playback_index",
-                        AsyncMock(return_value=([0, 2000], 9.5)),
-                    ),
-                ):
+                with patch("frigate.record.maintainer.probe_segment", probe):
                     await maintainer.validate_and_move_segment(
                         "test_cam",
                         reviews=[],
@@ -293,6 +293,46 @@ class TestSegmentAudioPresence(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(maintainer.end_time_cache[cache_path][3], audio_rate)
                 self.assertEqual(maintainer.end_time_cache[cache_path][4], audio_codec)
                 self.assertEqual(maintainer.end_time_cache[cache_path][5], video_codec)
+
+    async def test_segment_is_probed_with_one_process(self):
+        """Every segment is probed, so each process per segment adds up."""
+        maintainer = self._build_maintainer()
+        maintainer.move_segment = AsyncMock(return_value=None)
+        now = datetime.datetime.now(datetime.UTC)
+        maintainer.object_recordings_info["test_cam"] = [(now.timestamp(), [], [], [])]
+        output = json.dumps(
+            {
+                "packets": [
+                    {
+                        "codec_type": "video",
+                        "stream_index": 0,
+                        "pts_time": "0.000000",
+                        "flags": "K__",
+                    }
+                ],
+                "streams": [{"codec_type": "video", "codec_name": "h264"}],
+                "format": {"duration": "10.0"},
+            }
+        ).encode()
+        process = MagicMock(returncode=0)
+        process.communicate = AsyncMock(return_value=(output, b""))
+
+        with patch(
+            "asyncio.create_subprocess_exec", AsyncMock(return_value=process)
+        ) as spawn:
+            await maintainer.validate_and_move_segment(
+                "test_cam",
+                reviews=[],
+                recording={
+                    "start_time": now - datetime.timedelta(seconds=20),
+                    "cache_path": "/tmp/cache/test_cam@20260610143022+0000.mp4",
+                    "stream_type": "main",
+                },
+            )
+
+        spawn.assert_awaited_once()
+        maintainer.move_segment.assert_awaited_once()
+        self.assertEqual(maintainer.move_segment.await_args.args[11], [0])
 
     async def test_move_segment_insert_includes_has_audio(self):
         for has_audio, audio_rate, audio_codec, video_codec in (
@@ -538,12 +578,17 @@ class TestSegmentStartChaining(unittest.IsolatedAsyncioTestCase):
     async def test_out_of_order_probes_chain_in_segment_order(self):
         maintainer = _build_chaining_maintainer(self.T0)
 
-        async def probe(_ffmpeg, cache_path, get_duration=False):
+        async def probe(_ffmpeg, cache_path):
             # the earlier segment's probe finishes last
             if "chain0" in cache_path:
                 await asyncio.sleep(0.05)
 
-            return {"has_valid_video": True, "duration": 10.4}
+            return {
+                "has_valid_video": True,
+                "duration": 10.4,
+                "keyframes": [0],
+                "audio_duration": 10.0,
+            }
 
         recordings = [
             {
@@ -558,11 +603,7 @@ class TestSegmentStartChaining(unittest.IsolatedAsyncioTestCase):
         first_resolved = asyncio.Event()
 
         with (
-            patch("frigate.record.maintainer.get_video_properties", probe),
-            patch(
-                "frigate.record.maintainer.get_playback_index",
-                AsyncMock(return_value=([0], 10.0)),
-            ),
+            patch("frigate.record.maintainer.probe_segment", probe),
             patch(
                 "frigate.record.maintainer.os.path.getmtime",
                 MagicMock(side_effect=OSError("missing")),
